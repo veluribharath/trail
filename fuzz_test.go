@@ -170,6 +170,8 @@ func FuzzTranscripts(f *testing.F) {
 	for _, g := range []string{
 		"testdata/claude/projects/*/*.jsonl",
 		"testdata/codex/sessions/*/*/*/*.jsonl",
+		"testdata/current/claude/projects/*/*.jsonl",
+		"testdata/current/codex/sessions/*/*/*/*.jsonl",
 		"testdata/gemini/tmp/*/chats/*.json*",
 		"testdata/gemini/tmp/*/chats/*/*.jsonl",
 	} {

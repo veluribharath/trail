@@ -168,7 +168,7 @@ func (p *kiroProvider) Discover() ([]string, error) {
 // is unchanged. Discover passes the map it is building; other callers nil.
 func (p *kiroProvider) head(jsonl string, into map[string]kiroHeadEntry) kiroCLIHeader {
 	path := strings.TrimSuffix(jsonl, ".jsonl") + ".json"
-	stamp := kiroFileStamp(path)
+	stamp := fileStamp(path)
 	p.mu.Lock()
 	e, ok := p.heads[path]
 	p.mu.Unlock()
@@ -189,14 +189,6 @@ func kiroCLIID(path string, h kiroCLIHeader) string {
 		return h.SessionID
 	}
 	return strings.TrimSuffix(filepath.Base(path), ".jsonl")
-}
-
-func kiroFileStamp(path string) string {
-	fi, err := os.Stat(path)
-	if err != nil {
-		return "-"
-	}
-	return strconv.FormatInt(fi.Size(), 10) + "@" + strconv.FormatInt(fi.ModTime().UnixNano(), 10)
 }
 
 // dbRows lists the database's conversations, reading the tables again only
@@ -284,16 +276,16 @@ func (p *kiroProvider) Stamp(path string) (string, bool) {
 	if _, err := os.Stat(path); err != nil {
 		return "", false
 	}
-	stamp := kiroFileStamp(path)
+	stamp := fileStamp(path)
 	if filepath.Base(path) == "messages.jsonl" {
-		return stamp + ";" + kiroFileStamp(filepath.Join(filepath.Dir(path), "session.json")), true
+		return stamp + ";" + fileStamp(filepath.Join(filepath.Dir(path), "session.json")), true
 	}
-	stamp += ";" + kiroFileStamp(strings.TrimSuffix(path, ".jsonl")+".json")
+	stamp += ";" + fileStamp(strings.TrimSuffix(path, ".jsonl")+".json")
 	p.mu.Lock()
 	kids := p.children[kiroCLIID(path, p.heads[strings.TrimSuffix(path, ".jsonl")+".json"].head)]
 	p.mu.Unlock()
 	for _, k := range kids {
-		stamp += ";" + kiroFileStamp(k) + "," + kiroFileStamp(strings.TrimSuffix(k, ".jsonl")+".json")
+		stamp += ";" + fileStamp(k) + "," + fileStamp(strings.TrimSuffix(k, ".jsonl")+".json")
 	}
 	return stamp, true
 }
@@ -315,7 +307,7 @@ func (p *kiroProvider) Parse(path string, full bool) (*Transcript, error) {
 	p.mu.Unlock()
 	for _, k := range kids {
 		if c, err := p.parseCLI(k, full); err == nil {
-			kiroAddSidechain(t, c)
+			t.addSidechain(c)
 		}
 	}
 	t.finish()
@@ -924,46 +916,6 @@ func kiroSetResume(s *Session, cmd string) {
 	if s.Cwd != "" {
 		s.Resume = "cd " + shellQuote(s.Cwd) + " && " + cmd
 	}
-}
-
-// kiroAddSidechain puts a subagent's events into its parent, after the
-// parent's events up to the time the subagent started.
-func kiroAddSidechain(t, c *Transcript) {
-	for i := range c.Changes {
-		c.Changes[i].Rel = relTo(t.Session.Cwd, c.Changes[i].Path)
-	}
-	start := c.Session.Started
-	pos := len(t.Events)
-	for i, e := range t.Events {
-		if !start.IsZero() && e.Time.After(start) {
-			pos = i
-			break
-		}
-	}
-	n, base := len(c.Events), len(t.Changes)
-	for i := range t.Changes {
-		if t.Changes[i].Event >= pos {
-			t.Changes[i].Event += n
-		}
-	}
-	for i := range c.Events {
-		c.Events[i].Sidechain = true
-		for k := range c.Events[i].Changes {
-			c.Events[i].Changes[k] += base
-		}
-	}
-	for _, ch := range c.Changes {
-		if ch.Event >= 0 {
-			ch.Event += pos
-		}
-		t.Changes = append(t.Changes, ch)
-	}
-	events := make([]Event, 0, len(t.Events)+n)
-	events = append(events, t.Events[:pos]...)
-	events = append(events, c.Events...)
-	t.Events = append(events, t.Events[pos:]...)
-	t.touch(c.Session.Started)
-	t.touch(c.Session.Ended)
 }
 
 // kiroChanges turns a write tool's arguments into file changes. The CLI's

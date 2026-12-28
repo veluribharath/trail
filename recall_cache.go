@@ -19,7 +19,7 @@ import (
 // words from transcripts, so it is readable only by you, and -forget
 // deletes it.
 
-const recallCacheVersion = 1
+const recallCacheVersion = 2 // 2: subagents' steps are part of their session
 
 func recallCacheDir() string {
 	d, err := os.UserCacheDir()

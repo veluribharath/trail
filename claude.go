@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"io"
 	"os"
@@ -48,15 +49,24 @@ func (p *claudeProvider) Discover() ([]string, error) {
 }
 
 type claudeLine struct {
-	Type        string          `json:"type"`
-	Timestamp   string          `json:"timestamp"`
-	SessionID   string          `json:"sessionId"`
-	Cwd         string          `json:"cwd"`
-	GitBranch   string          `json:"gitBranch"`
-	IsSidechain bool            `json:"isSidechain"`
-	IsMeta      bool            `json:"isMeta"`
-	UUID        string          `json:"uuid"`
-	Message     json.RawMessage `json:"message"`
+	Type        string `json:"type"`
+	Timestamp   string `json:"timestamp"`
+	SessionID   string `json:"sessionId"`
+	Cwd         string `json:"cwd"`
+	GitBranch   string `json:"gitBranch"`
+	IsSidechain bool   `json:"isSidechain"`
+	IsMeta      bool   `json:"isMeta"`
+	UUID        string `json:"uuid"`
+	// Text Claude Code wrote in the user's place when it compacted the
+	// conversation.
+	IsCompactSummary bool `json:"isCompactSummary"`
+	// A forked session starts with a copy of the original. These name the
+	// session a copied line came from.
+	RequestSessionID string `json:"requestSessionId"`
+	ForkedFrom       struct {
+		SessionID string `json:"sessionId"`
+	} `json:"forkedFrom"`
+	Message json.RawMessage `json:"message"`
 
 	// Session names. /rename writes custom-title; Claude Code names sessions
 	// on its own with ai-title; versions before that wrote summary lines.
@@ -114,11 +124,12 @@ type claudeUsages struct {
 }
 
 type claudeResponse struct {
-	st step
-	ev int // last event the response produced, or -1
+	st        step
+	ev        int  // last event the response produced, or -1
+	inherited bool // billed to the session this one was forked from
 }
 
-func (c *claudeUsages) see(msg *claudeMessage, ev int) {
+func (c *claudeUsages) see(msg *claudeMessage, ev int, inherited bool) {
 	if msg.Usage == nil || strings.HasPrefix(msg.Model, "<") {
 		return
 	}
@@ -135,7 +146,7 @@ func (c *claudeUsages) see(msg *claudeMessage, ev int) {
 		c.byID[id] = r
 		c.order = append(c.order, id)
 	}
-	r.st = msg.Usage.step(msg.Model)
+	r.st, r.inherited = msg.Usage.step(msg.Model), inherited
 	if ev >= 0 {
 		r.ev = ev
 	}
@@ -144,36 +155,62 @@ func (c *claudeUsages) see(msg *claudeMessage, ev int) {
 func (c *claudeUsages) apply(t *Transcript) {
 	for _, id := range c.order {
 		r := c.byID[id]
+		if r.inherited {
+			// The step shows what it cost; the total doesn't count it.
+			total := t.Session.Usage
+			t.Session.Usage = nil
+			t.addUsage(r.st, r.ev)
+			t.Session.Usage = total
+			continue
+		}
 		t.addUsage(r.st, r.ev)
 	}
 }
 
-// addClaudeSubagents adds the usage of subagent transcripts, which newer
-// versions keep in <session-id>/subagents/ next to the session file. Their
-// steps aren't shown, but what they cost belongs to the session.
-func addClaudeSubagents(t *Transcript, path string) {
+// claudeSubagents lists a session's subagent transcripts, which newer
+// versions keep in <session-id>/subagents/ next to the session file.
+func claudeSubagents(path string) []string {
 	files, _ := filepath.Glob(filepath.Join(strings.TrimSuffix(path, ".jsonl"), "subagents", "*.jsonl"))
-	for _, name := range files {
-		f, err := os.Open(name)
+	return files
+}
+
+// Stamp covers the subagents' files too: what they do is part of the session.
+func (p *claudeProvider) Stamp(path string) (string, bool) {
+	if _, err := os.Stat(path); err != nil {
+		return "", false
+	}
+	stamp := fileStamp(path)
+	for _, f := range claudeSubagents(path) {
+		stamp += ";" + fileStamp(f)
+	}
+	return stamp, true
+}
+
+// addClaudeSubagents puts each subagent's steps, edits and usage inside the
+// session, and counts what it read in Size.
+func (p *claudeProvider) addClaudeSubagents(t *Transcript, path string, full bool, seen *claudeSeen) {
+	var kids []*Transcript
+	for _, name := range claudeSubagents(path) {
+		b, err := readComplete(name)
 		if err != nil {
 			continue
 		}
-		var us claudeUsages
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 0, 1<<20), 64<<20)
-		for sc.Scan() {
-			var ln claudeLine
-			if json.Unmarshal(sc.Bytes(), &ln) != nil || ln.Type != "assistant" || len(ln.Message) == 0 {
-				continue
-			}
-			var msg claudeMessage
-			if json.Unmarshal(ln.Message, &msg) == nil {
-				us.see(&msg, -1)
-			}
+		t.Size += int64(len(b))
+		if c, _ := p.parseFile(bytes.NewReader(b), name, full, seen); c != nil {
+			kids = append(kids, c)
 		}
-		f.Close()
-		us.apply(t)
 	}
+	sort.SliceStable(kids, func(i, j int) bool { return kids[i].Session.Started.Before(kids[j].Session.Started) })
+	for _, c := range kids {
+		t.addSidechain(c)
+	}
+}
+
+// claudeSeen is what a session file holds that a subagent's file may repeat:
+// a subagent can start with a copy of the conversation so far.
+type claudeSeen struct {
+	uuids     map[string]bool
+	responses map[string]*claudeResponse
 }
 
 type claudeBlock struct {
@@ -198,7 +235,16 @@ func (p *claudeProvider) Parse(path string, full bool) (*Transcript, error) {
 }
 
 func (p *claudeProvider) ParseLines(f io.Reader, path string, full bool) (*Transcript, error) {
+	seen := &claudeSeen{}
+	t, err := p.parseFile(f, path, full, seen)
+	p.addClaudeSubagents(t, path, full, seen)
+	t.finish()
+	return t, err
+}
 
+// parseFile reads one file, a session's or a subagent's. Lines and responses
+// already in seen are skipped, and an empty seen is filled with this file's.
+func (p *claudeProvider) parseFile(f io.Reader, path string, full bool, seen *claudeSeen) (*Transcript, error) {
 	id := strings.TrimSuffix(filepath.Base(path), ".jsonl")
 	t := &Transcript{Session: &Session{ID: id, Provider: "claude", Path: path}}
 	s := t.Session
@@ -208,12 +254,31 @@ func (p *claudeProvider) ParseLines(f io.Reader, path string, full bool) (*Trans
 	type summary struct{ leaf, text string }
 	var summaries []summary
 	var usages claudeUsages
+	bareCommand := false      // s.Prompt is a command with no arguments
+	here := map[string]bool{} // session id -> its file is in this folder
+	inherited := func(ln *claudeLine) bool {
+		from := ln.RequestSessionID
+		if from == "" {
+			from = ln.ForkedFrom.SessionID
+		}
+		if from == "" || from == id || from == ln.SessionID {
+			return false
+		}
+		// With the original gone, this copy is the only record.
+		ok, known := here[from]
+		if !known {
+			_, err := os.Stat(filepath.Join(filepath.Dir(path), from+".jsonl"))
+			ok = err == nil && filepath.Base(from) == from
+			here[from] = ok
+		}
+		return ok
+	}
 
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 1<<20), 64<<20)
 	for sc.Scan() {
 		var ln claudeLine
-		if json.Unmarshal(sc.Bytes(), &ln) != nil {
+		if json.Unmarshal(sc.Bytes(), &ln) != nil || (ln.UUID != "" && seen.uuids[ln.UUID]) {
 			continue
 		}
 		if ln.Cwd != "" && s.Cwd == "" {
@@ -248,11 +313,12 @@ func (p *claudeProvider) ParseLines(f io.Reader, path string, full bool) (*Trans
 		default:
 			continue
 		}
-		if ln.IsMeta || len(ln.Message) == 0 {
+		if ln.IsMeta || ln.IsCompactSummary || len(ln.Message) == 0 {
 			continue
 		}
 		ts := parseTime(ln.Timestamp)
 		t.touch(ts)
+		copied := inherited(&ln)
 
 		var msg claudeMessage
 		if json.Unmarshal(ln.Message, &msg) != nil {
@@ -280,38 +346,45 @@ func (p *claudeProvider) ParseLines(f io.Reader, path string, full bool) (*Trans
 					continue
 				}
 				if ln.Type == "user" {
-					if isClaudeNoise(text) {
+					// A command comes wrapped in tags, in either order, so
+					// unwrap it before looking for injected text.
+					cmd := cleanClaudeCommand(text)
+					if cmd == text && isClaudeNoise(text) {
 						continue
 					}
-					text = cleanClaudeCommand(text)
-					if s.Prompt == "" && !ln.IsSidechain {
-						s.Prompt = oneLine(text, promptChars)
+					bare := cmd != text && !strings.Contains(cmd, " ")
+					text = cmd
+					// "/clear" says little about a session: a later prompt
+					// describes it better.
+					if (s.Prompt == "" || bareCommand && !bare) && !ln.IsSidechain {
+						s.Prompt, bareCommand = oneLine(text, promptChars), bare
 					}
 				}
 				s.Messages++
 				if full {
-					t.Events = append(t.Events, Event{Kind: ln.Type, Time: ts, Text: text, Sidechain: ln.IsSidechain})
+					t.Events = append(t.Events, Event{Kind: ln.Type, Time: ts, Text: text, Sidechain: ln.IsSidechain, inherited: copied})
 				}
 			case "thinking":
 				if full && strings.TrimSpace(b.Thinking) != "" {
-					t.Events = append(t.Events, Event{Kind: "thinking", Time: ts, Text: b.Thinking, Sidechain: ln.IsSidechain})
+					t.Events = append(t.Events, Event{Kind: "thinking", Time: ts, Text: b.Thinking, Sidechain: ln.IsSidechain, inherited: copied})
 				}
 			case "tool_use":
 				changes := claudeChanges(b.Name, b.Input)
 				if !full {
 					// Summary only needs the change count and file list.
 					for _, c := range changes {
+						c.inherited = copied
 						t.addChange(c, -1)
 					}
 					continue
 				}
-				ev := Event{Kind: "tool", Time: ts, Tool: b.Name, Sidechain: ln.IsSidechain,
+				ev := Event{Kind: "tool", Time: ts, Tool: b.Name, Sidechain: ln.IsSidechain, inherited: copied,
 					Summary: claudeToolSummary(b.Name, b.Input, s.Cwd), Input: clip(claudeToolInput(b.Name, b.Input), maxToolText)}
 				t.Events = append(t.Events, ev)
 				idx := len(t.Events) - 1
 				calls[b.ID] = idx
 				for _, c := range changes {
-					c.Time = ts
+					c.Time, c.inherited = ts, copied
 					t.addChange(c, idx)
 				}
 			case "tool_result":
@@ -324,12 +397,14 @@ func (p *claudeProvider) ParseLines(f io.Reader, path string, full bool) (*Trans
 				}
 			}
 		}
-		if ln.Type == "assistant" {
-			usages.see(&msg, len(t.Events)-1)
+		if ln.Type == "assistant" && (msg.ID == "" || seen.responses[msg.ID] == nil) {
+			usages.see(&msg, len(t.Events)-1, copied)
 		}
 	}
 	usages.apply(t)
-	addClaudeSubagents(t, path)
+	if seen.uuids == nil {
+		seen.uuids, seen.responses = uuids, usages.byID
+	}
 	if s.Cwd == "" {
 		s.Cwd = decodeClaudeDir(filepath.Base(filepath.Dir(path)))
 	}
@@ -357,7 +432,6 @@ func (p *claudeProvider) ParseLines(f io.Reader, path string, full bool) (*Trans
 			}
 		}
 	}
-	t.finish()
 	return t, sc.Err()
 }
 
@@ -448,7 +522,8 @@ func claudeToolInput(tool string, raw json.RawMessage) string {
 // the person typing it.
 func isClaudeNoise(text string) bool {
 	for _, p := range []string{"<system-reminder>", "<local-command-stdout>", "<local-command-stderr>",
-		"Caveat: The messages below", "[Request interrupted", "<command-message>"} {
+		"Caveat: The messages below", "[Request interrupted", "<command-message>",
+		"<local-command-caveat>", "<task-notification>", "This session is being continued from a previous conversation"} {
 		if strings.HasPrefix(text, p) {
 			return true
 		}
@@ -457,9 +532,9 @@ func isClaudeNoise(text string) bool {
 }
 
 // cleanClaudeCommand turns "<command-name>/foo</command-name><command-args>x</command-args>"
-// into "/foo x".
+// into "/foo x". Newer versions put a <command-message> before the name.
 func cleanClaudeCommand(text string) string {
-	if !strings.Contains(text, "<command-name>") {
+	if !strings.HasPrefix(text, "<command-name>") && !strings.HasPrefix(text, "<command-message>") {
 		return text
 	}
 	name := between(text, "<command-name>", "</command-name>")
