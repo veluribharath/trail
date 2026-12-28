@@ -62,6 +62,53 @@ func TestRedact(t *testing.T) {
 	}
 }
 
+// Passwords made of ordinary words, where the place says what they are.
+func TestRedactByPlace(t *testing.T) {
+	word := "correcthorse" + "battery"
+	for _, in := range []string{
+		"PGPASSWORD=" + word + " psql -h db",
+		"export DB_PASSWORD='" + word + "'",
+		"MYSQL_ROOT_PASSWORD=" + word,
+		"DEPLOY_TOKEN=" + word,
+		"STRIPE_KEY=" + word,
+		"mysql -u root -p" + word + " shop",
+		"mysqldump --single-transaction \\\n  -p'" + word + "' shop > x.sql",
+		"sshpass -p " + word + " ssh box",
+		"curl -s -u admin:" + word + " https://x.example",
+		"curl --user=admin:" + word + " https://x.example",
+		"tool --password=" + word,
+		"Authorization: Bearer " + word,
+		`-H "Authorization: Basic ` + word + `"`,
+		"sent bearer " + word + "staple",
+	} {
+		if out := Redact(in); strings.Contains(out, word) || !strings.Contains(out, redacted) {
+			t.Errorf("%q -> %q", in, out)
+		}
+	}
+	if out := Redact("PASSWORD=abc1 API_KEY=xyz9"); out != "PASSWORD="+redacted+" API_KEY="+redacted {
+		t.Errorf("short values: %q", out)
+	}
+	for _, in := range []string{
+		`PGPASSWORD="$DB_PASS" psql`,
+		"API_KEY=os.environ['X']",
+		"API_KEY=process.env.API_KEY",
+		"MAX_TOKENS=4096",
+		"SSH_KEY=~/.ssh/id_ed25519",
+		"mysql -u root -p shop",
+		"mysql --port 3306 --protocol=tcp",
+		"mkdir -p a/b && cp -p x y",
+		"curl -u admin https://x.example:8443/path",
+		"Authorization: Bearer $TOKEN",
+		"Authorization: Bearer <token>",
+		"the token authentication middleware",
+		"USE_TOKEN=true",
+	} {
+		if out := Redact(in); out != in {
+			t.Errorf("over-redacted %q -> %q", in, out)
+		}
+	}
+}
+
 func TestRedactTranscript(t *testing.T) {
 	key := "sk-" + "ant-api03-abcdefghijklmnopqrstuvwxyz0123456789"
 	tr := &Transcript{

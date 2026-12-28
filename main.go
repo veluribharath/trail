@@ -39,6 +39,7 @@ func currentVersion() string {
 
 func main() {
 	host := flag.String("host", "127.0.0.1", "address to listen on; use 0.0.0.0 to browse from another machine")
+	allowHost := flag.String("allow-host", "", "extra host names the page may be opened by, comma-separated (IP addresses, localhost and this machine's own name always work)")
 	port := flag.Int("port", 7878, "port to listen on (0 picks a free one)")
 	claudeDir := flag.String("claude-dir", envOr("CLAUDE_CONFIG_DIR", filepath.Join(homeDir(), ".claude")), "Claude Code config directory")
 	codexDir := flag.String("codex-dir", envOr("CODEX_HOME", filepath.Join(homeDir(), ".codex")), "Codex home directory")
@@ -263,7 +264,7 @@ func main() {
 		os.Exit(0)
 	}()
 
-	srv := &Server{index: idx, search: srch, semantic: sem, notes: notes, retro: NewRetroCache(idx), home: homeDir(), version: currentVersion()}
+	srv := &Server{index: idx, search: srch, semantic: sem, notes: notes, retro: NewRetroCache(idx), home: homeDir(), version: currentVersion(), hosts: serverHosts(*host, *allowHost)}
 	httpSrv := &http.Server{Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	if err := httpSrv.Serve(ln); err != nil {
 		fmt.Fprintln(os.Stderr, "trail:", err)

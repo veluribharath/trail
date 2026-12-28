@@ -5,6 +5,7 @@ import (
 	"embed"
 	"encoding/json"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -24,6 +25,7 @@ type Server struct {
 	notes    *NoteStore
 	home     string
 	version  string
+	hosts    []string // names besides localhost that the page may be opened by
 }
 
 func (s *Server) Handler() http.Handler {
@@ -46,7 +48,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/ping", s.handlePing)
 	sub, _ := fs.Sub(webFS, "web")
 	mux.Handle("GET /", noCache(http.FileServer(http.FS(sub))))
-	return securityHeaders(mux)
+	return s.secure(mux)
 }
 
 func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
@@ -76,7 +78,7 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 // handleSetNotes replaces one session's notes and bookmarks. It is the only
 // request that writes anything, and it writes only trail's own notes file.
 // Browsers send a JSON PUT across sites only after a CORS preflight, which
-// this server never answers, and securityHeaders refuses cross-site fetches.
+// this server never answers, and secure refuses cross-site fetches.
 func (s *Server) handleSetNotes(w http.ResponseWriter, r *http.Request) {
 	if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
 		fail(w, http.StatusUnsupportedMediaType, "send notes as application/json")
@@ -130,7 +132,8 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleExport sends one session as an offline HTML file. It's a download,
-// so the browser asks where to save it; trail itself writes nothing.
+// so the browser asks where to save it; trail itself writes nothing. Anything
+// that looks like a credential is hidden unless the request says redact=0.
 func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	t, err := s.index.Load(r.URL.Query().Get("id"))
 	if err != nil {
@@ -142,7 +145,7 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 		notes = s.notes.Get(t.Session.Key)
 	}
 	var b bytes.Buffer
-	if err := ExportHTMLNotes(r.Context(), &b, t, s.home, s.version, false, notes); err != nil {
+	if err := ExportHTMLNotes(r.Context(), &b, t, s.home, s.version, r.URL.Query().Get("redact") != "0", notes); err != nil {
 		fail(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -233,8 +236,9 @@ func (s *Server) handleCommit(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleBlame attributes a file's lines to sessions. A relative path is read
-// against the session named by id. Only files under a folder some session
-// ran in can be read, so the page can't be used to read anything else.
+// against the session named by id. Only files a session edited, or in a
+// project folder some session ran in, can be read, so the page can't be used
+// to read anything else.
 func (s *Server) handleBlame(w http.ResponseWriter, r *http.Request) {
 	p := strings.TrimSpace(r.URL.Query().Get("path"))
 	if p == "~" || strings.HasPrefix(p, "~/") {
@@ -259,23 +263,57 @@ func (s *Server) handleBlame(w http.ResponseWriter, r *http.Request) {
 	} else {
 		p = realPath(filepath.Clean(p))
 	}
-	if !s.underSession(p) {
-		fail(w, http.StatusForbidden, "trail only reads files inside folders your sessions ran in.")
+	if !s.blameable(p) {
+		fail(w, http.StatusForbidden, "trail only reads files your sessions edited, or inside project folders they ran in.")
 		return
 	}
 	writeJSON(w, Blame(r.Context(), s.index, p))
 }
 
-func (s *Server) underSession(p string) bool {
+// secretDirs hold credentials. Blame never reads inside them, whichever
+// folder a session ran in.
+var secretDirs = map[string]bool{".ssh": true, ".aws": true, ".azure": true, ".gnupg": true, ".kube": true, ".docker": true, ".password-store": true, "gcloud": true}
+
+// blameable says whether blame may read the file at p, a path with its links
+// resolved.
+func (s *Server) blameable(p string) bool {
+	for _, part := range strings.Split(filepath.ToSlash(p), "/") {
+		if secretDirs[strings.ToLower(part)] {
+			return false
+		}
+	}
+	resolve := func(dir string) string {
+		if d, err := filepath.EvalSymlinks(dir); err == nil {
+			return d
+		}
+		return dir
+	}
+	home := s.home
+	if home != "" {
+		home = resolve(home)
+	}
 	for _, sess := range s.index.Sessions() {
 		for _, dir := range []string{sess.Root, sess.Worktree, sess.Cwd} {
 			if dir == "" || !filepath.IsAbs(dir) {
 				continue
 			}
-			if d, err := filepath.EvalSymlinks(dir); err == nil {
-				dir = d
+			// A session run in the home folder, or above it, doesn't open
+			// up everything there.
+			if dir = resolve(dir); holdsHome(dir, home) {
+				continue
 			}
-			if rel, err := filepath.Rel(dir, p); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+			if rel, err := filepath.Rel(dir, p); err == nil && rel != "." && !outside(rel) {
+				return true
+			}
+		}
+		for _, f := range sess.Files {
+			if filepath.Base(f) != filepath.Base(p) {
+				continue
+			}
+			if !filepath.IsAbs(f) {
+				f = filepath.Join(sess.Cwd, f)
+			}
+			if realPath(filepath.Clean(f)) == p {
 				return true
 			}
 		}
@@ -303,13 +341,20 @@ func noCache(h http.Handler) http.Handler {
 	})
 }
 
-// securityHeaders keeps the page from loading anything off-box and refuses
-// cross-site reads of the API, since transcripts can contain secrets.
-func securityHeaders(h http.Handler) http.Handler {
+// secure keeps the page from loading anything off-box and refuses cross-site
+// reads of the API, since transcripts can contain secrets. It also refuses
+// requests addressed to a name trail doesn't know: a website can point its own
+// name at this machine (DNS rebinding), and the browser then treats trail's
+// pages as that site's.
+func (s *Server) secure(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
+		if !s.knownHost(r.Host) {
+			fail(w, http.StatusForbidden, "trail doesn't answer to the name in this address. Open it by IP address or as localhost, or start trail with -allow-host and the name.")
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
 				fail(w, http.StatusForbidden, "cross-site request refused")
@@ -318,6 +363,46 @@ func securityHeaders(h http.Handler) http.Handler {
 		}
 		h.ServeHTTP(w, r)
 	})
+}
+
+// knownHost checks a request's Host header. An IP address is always fine,
+// since rebinding needs a name, and so is any port, which an SSH tunnel may
+// change.
+func (s *Server) knownHost(host string) bool {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.TrimSuffix(strings.ToLower(strings.Trim(host, "[]")), ".")
+	if ip, _, _ := strings.Cut(host, "%"); net.ParseIP(ip) != nil {
+		return true
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	for _, h := range s.hosts {
+		if h != "" && host == strings.TrimSuffix(strings.ToLower(h), ".") {
+			return true
+		}
+	}
+	return false
+}
+
+// serverHosts lists the names the page may be opened by: the one trail
+// listens on, those given with -allow-host, and, when other machines can
+// reach it, this machine's own.
+func serverHosts(listen, allow string) []string {
+	hosts := []string{listen}
+	for _, h := range strings.Split(allow, ",") {
+		if h = strings.TrimSpace(h); h != "" {
+			hosts = append(hosts, h)
+		}
+	}
+	if ip := net.ParseIP(listen); listen != "localhost" && (ip == nil || !ip.IsLoopback()) {
+		if name, err := os.Hostname(); err == nil && name != "" {
+			hosts = append(hosts, name, name+".local")
+		}
+	}
+	return hosts
 }
 
 func homeDir() string {

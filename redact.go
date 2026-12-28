@@ -36,7 +36,18 @@ var redactRules = []redactRule{
 	{re: regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`)}, // JWT
 	// Credentials in a URL: keep the scheme and user, hide the password.
 	{re: regexp.MustCompile(`\b[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@"']+:([^/\s@"']+)@`), group: 1},
-	{re: regexp.MustCompile(`(?i)\b(?:bearer|basic|token)\s+([A-Za-z0-9._~+/=-]{12,})`), group: 1, keep: wordLike},
+	// In a header, whatever follows the scheme is the credential.
+	{re: regexp.MustCompile(`(?i)\bauthorization["']?\s*[:=]\s*["']?(?:bearer|basic|token)\s+([A-Za-z0-9._~+/=-]{8,})`), group: 1, keep: placeholder},
+	{re: regexp.MustCompile(`(?i)\b(?:bearer|basic|token)\s+([A-Za-z0-9._~+/=-]{12,})`), group: 1, keep: func(v string) bool { return wordLike(v) && !longRun.MatchString(v) }},
+	// Passwords given on a command line.
+	{re: regexp.MustCompile(`\b(?:mysql|mysqldump|mysqladmin|mysqlimport|mariadb|mariadb-dump|mariadb-admin)\b(?:\\\n|[^\n|;&])*?\s-p["']?([^\s"']+)`), group: 1, keep: placeholder},
+	{re: regexp.MustCompile(`\bsshpass\s+-p\s*["']?([^\s"']+)`), group: 1, keep: placeholder},
+	{re: regexp.MustCompile(`\bcurl\b(?:\\\n|[^\n|;&])*?\s(?:-u|-U|--user|--proxy-user)[\s=]*["']?[^\s:"']+:([^\s"']+)`), group: 1, keep: placeholder},
+	{re: regexp.MustCompile(`(?i)\s--?(?:password|passwd)=["']?([^\s"']{3,})`), group: 1, keep: placeholder},
+	// Environment variables. NAME=value with a name like this is a setting,
+	// not code, so an ordinary word is a secret too.
+	{re: regexp.MustCompile(`\b(?:[A-Z][A-Z0-9_]*_)?(?:[A-Z0-9]*PASSWORD|PASSWD|PASSPHRASE)=["']?([^\s"'` + "`" + `;,(){}\[\]<>]{3,})`), group: 1, keep: placeholder},
+	{re: regexp.MustCompile(`\b[A-Z][A-Z0-9_]*(?:SECRET|TOKEN|_KEY)=["']?([^\s"'` + "`" + `;,(){}\[\]<>]{4,})`), group: 1, keep: func(v string) bool { return placeholder(v) || strings.Trim(v, "0123456789") == "" }},
 	// key = value, key: value, KEY=value, "key": "value" for names that say secret.
 	{re: regexp.MustCompile(`(?i)[A-Za-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|auth)[A-Za-z0-9_-]*["']?\s*(?::=|=|:)\s*["']?([^\s"'` + "`" + `,;(){}\[\]<>]{6,})`), group: 1, keep: wordLike},
 	// A long run that mixes upper case, lower case and digits is almost
@@ -76,6 +87,30 @@ func (r redactRule) apply(s string) string {
 	}
 	b.WriteString(s[last:])
 	return b.String()
+}
+
+// longRun is letters only, longer than the words that follow "token" in prose.
+var longRun = regexp.MustCompile(`^[A-Za-z]{20,}$`)
+
+// placeholder reports whether a value where a secret belongs only refers to
+// one: a variable, a path, or a lookup in code.
+func placeholder(v string) bool {
+	if strings.Contains(v, redacted) || strings.HasPrefix(v, "$") || strings.HasPrefix(v, "%") || strings.HasPrefix(v, "<") {
+		return true
+	}
+	if strings.ContainsRune(v, '/') && strings.ContainsAny(v[:1], "/~.") {
+		return true
+	}
+	for _, p := range []string{"os.", "process.env", "import.meta", "env.", "secrets.", "config.", "settings."} {
+		if strings.HasPrefix(v, p) {
+			return true
+		}
+	}
+	switch strings.ToLower(v) {
+	case "true", "false", "null", "none", "nil", "undefined":
+		return true
+	}
+	return false
 }
 
 // wordLike reports whether a value after "token =" or "Bearer" is code
