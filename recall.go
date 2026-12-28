@@ -304,9 +304,20 @@ func recallRoot(idx *Index, cwd string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// The project the folder is in: the deepest root that holds it.
+	// A repository is its own project, also when sessions ran in a folder
+	// above it.
+	root, _ := idx.repoRoot(abs)
+	if _, err := os.Stat(filepath.Join(root, ".git")); err == nil {
+		return root, nil
+	}
+	// Otherwise the project the folder is in: the deepest root that holds it.
+	// The home folder and those above it hold every project, so they count
+	// only for a prompt typed right there.
 	best := ""
 	for _, s := range idx.Sessions() {
+		if s.Root != abs && holdsHome(s.Root, homeDir()) {
+			continue
+		}
 		if (s.Root == abs || strings.HasPrefix(abs, s.Root+string(filepath.Separator))) && len(s.Root) > len(best) {
 			best = s.Root
 		}
@@ -314,8 +325,16 @@ func recallRoot(idx *Index, cwd string) (string, error) {
 	if best != "" {
 		return best, nil
 	}
-	root, _ := idx.repoRoot(abs)
 	return root, nil
+}
+
+// holdsHome says whether dir is the home folder or one above it.
+func holdsHome(dir, home string) bool {
+	if home == "" {
+		return filepath.Dir(dir) == dir
+	}
+	rel, err := filepath.Rel(dir, home)
+	return err == nil && !outside(rel)
 }
 
 // recallHit is a session picked for a prompt, with the text to show.
@@ -570,11 +589,11 @@ func runRecall(idx *Index, args []string, stdin io.Reader, stdout, stderr io.Wri
 		}
 		return nil
 	}
-	defer a.r.saveCache()
 	if a.err != nil {
 		entry.Skipped = "error"
 		return a.err
 	}
+	defer a.r.saveCache()
 	if *explain {
 		fmt.Fprintf(stderr, "project %s · %d sessions · indexed in %s · terms %v\n", a.r.root, len(a.r.byKey), a.r.scored.Round(time.Millisecond), recallTerms(in.Prompt))
 		for i, c := range a.cands {
