@@ -124,3 +124,54 @@ func TestRedactTranscript(t *testing.T) {
 		}
 	}
 }
+
+// A secret is hidden whole, wherever on the line it is and however quoted.
+func TestRedactWhole(t *testing.T) {
+	for in, want := range map[string]string{
+		`TOKEN=correcthorse`:                                  `TOKEN=[redacted]`,
+		`export SECRET=correcthorse`:                          `export SECRET=[redacted]`,
+		`PGPASSWORD="correct horse battery" psql -h db`:       `PGPASSWORD="[redacted]" psql -h db`,
+		`PGPASSWORD='correct horse battery' psql -h db`:       `PGPASSWORD='[redacted]' psql -h db`,
+		`{"cmd":"PGPASSWORD=\"correct horse battery\" psql"}`: `{"cmd":"PGPASSWORD=\"[redacted]\" psql"}`,
+		`PASSWORD="say \"correct horse\" twice" run`:          `PASSWORD="[redacted]" run`,
+		`PASSWORD="correct horse bat`:                         `PASSWORD="[redacted]`,
+		`DEPLOY_TOKEN="correct horse battery" run`:            `DEPLOY_TOKEN="[redacted]" run`,
+		`password: "Tr0ub4dor&3 horse battery", user: "me"`:   `password: "[redacted]", user: "me"`,
+		`tool --password="correct horse battery" -v`:          `tool --password="[redacted]" -v`,
+		`tool --password "correct horse battery" -v`:          `tool --password "[redacted]" -v`,
+		`--password=correcthorse -v`:                          `--password=[redacted] -v`,
+		`["tool","--password=correcthorse","-v"]`:             `["tool","--password=[redacted]","-v"]`,
+		`mysql -u root -p'correct horse' shop`:                `mysql -u root -p'[redacted]' shop`,
+		`sshpass -p "correct horse" ssh box`:                  `sshpass -p "[redacted]" ssh box`,
+		`curl -u "me:correct horse" https://x.example`:        `curl -u "me:[redacted]" https://x.example`,
+		`curl -u me:'correct horse' https://x.example`:        `curl -u me:'[redacted]' https://x.example`,
+		`curl -U px:correcthorse -u me:batterystaple x.test`:  `curl -U px:[redacted] -u me:[redacted] x.test`,
+		`curl -u a:correcthorse x.test -: -u b:battery y`:     `curl -u a:[redacted] x.test -: -u b:[redacted] y`,
+		`curl "https://x.test?a=1&b=2" -su me:correcthorse`:   `curl "https://x.test?a=1&b=2" -su me:[redacted]`,
+		"curl -d '{\n\"a\": 1\n}' -u me:correcthorse x.test":  "curl -d '{\n\"a\": 1\n}' -u me:[redacted] x.test",
+	} {
+		if out := Redact(in); out != want {
+			t.Errorf("%q\n got %q\nwant %q", in, out, want)
+		}
+	}
+	for _, in := range []string{
+		`TOKEN="$(gh auth token)"`,
+		`SECRET=$1`,
+		`TOKEN=1234`,
+		`fmt.Println("TOKEN=" + tok, "and more words here")`,
+		`{"a":"PASSWORD=","b":"some other words"}`,
+		`password: "Enter your password"`,
+		`password: 'Password is required'`,
+		`curl https://x.test; docker run -u 1000:1000 img`,
+		`ssh -p 2222 -u me:x box`,
+		`pass --password to the tool`,
+	} {
+		if out := Redact(in); out != in {
+			t.Errorf("over-redacted %q -> %q", in, out)
+		}
+	}
+	// Hiding one value must not stop the next from being seen.
+	if out := Redact(`password: "first token=Zz9!correcthorse"`); strings.Contains(out, "correcthorse") {
+		t.Errorf("nested: %q", out)
+	}
+}

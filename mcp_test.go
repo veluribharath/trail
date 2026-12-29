@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -164,6 +165,74 @@ func TestMCPRedacts(t *testing.T) {
 			t.Errorf("get_session should show where the key was:\n%s", s)
 		}
 	}
+}
+
+// A match is redacted before it is cut to a snippet: the cut can drop the name
+// that gives a secret away, or enough of a key that its pattern misses it.
+func TestMCPRedactsBeforeCutting(t *testing.T) {
+	dir := t.TempDir()
+	proj := filepath.Join(dir, "projects", "-work-keys")
+	os.MkdirAll(proj, 0o755)
+	jwt := "eyJ" + strings.Repeat("head", 15) + ".eyJ" + strings.Repeat("load", 40) + "." + strings.Repeat("sign", 10)
+	text := func(id, s string) {
+		b, _ := json.Marshal(s)
+		line := `{"type":"user","sessionId":"` + id + `","cwd":"/work/keys","timestamp":"2026-10-01T10:00:00Z","uuid":"u1","message":{"role":"user","content":` + string(b) + `}}`
+		os.WriteFile(filepath.Join(proj, id+".jsonl"), []byte("{}\n"+line+"\n"), 0o644)
+	}
+	pad := strings.Repeat("lorem ipsum ", 20)
+	text("k1", pad+"PGPASSWORD=\"alpha "+strings.Repeat("bravo ", 12)+"hunter2 zebra\" "+pad)
+	text("c1", pad+"giraffe "+jwt+" "+pad)
+
+	check := func(t *testing.T, m *mcpServer) {
+		got := mcpSession(t, m, call(1, "search_sessions", `{"query":"zebra"}`), call(2, "search_sessions", `{"query":"giraffe"}`))
+		if s, _ := toolText(t, got["1"]); strings.Contains(s, "hunter2") || !strings.Contains(s, "claude:k1") {
+			t.Errorf("password:\n%s", s)
+		}
+		if s, _ := toolText(t, got["2"]); strings.Contains(s, "eyJ") || !strings.Contains(s, "claude:c1") {
+			t.Errorf("cut key:\n%s", s)
+		}
+	}
+	index := func() *Index { return NewIndex(&claudeProvider{dir: dir}) }
+	t.Run("local", func(t *testing.T) {
+		m := newMCPServer(index(), nil, "dev")
+		m.uiPath = ""
+		check(t, m)
+	})
+	window := func(t *testing.T, wrap func(http.Handler) http.Handler) *mcpServer {
+		ui := index()
+		ui.Scan(0)
+		srch := NewSearch(ui)
+		srch.Sync()
+		srv := httptest.NewServer(wrap((&Server{index: ui, search: srch, home: "/work", version: "dev"}).Handler()))
+		t.Cleanup(srv.Close)
+		m := newMCPServer(index(), nil, "dev")
+		m.uiPath = filepath.Join(t.TempDir(), "ui.json")
+		b, _ := json.Marshal(uiAnnounce{URL: srv.URL})
+		os.WriteFile(m.uiPath, b, 0o600)
+		return m
+	}
+	t.Run("window", func(t *testing.T) {
+		m := window(t, func(h http.Handler) http.Handler { return h })
+		check(t, m)
+		if m.useLocal {
+			t.Error("the window should have answered")
+		}
+	})
+	// A window from an older trail doesn't know to redact, so it isn't used.
+	t.Run("older window", func(t *testing.T) {
+		m := window(t, func(h http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				q.Del("redact")
+				r.URL.RawQuery = q.Encode()
+				h.ServeHTTP(w, r)
+			})
+		})
+		check(t, m)
+		if !m.useLocal {
+			t.Error("an older window's snippets must not be used")
+		}
+	})
 }
 
 func TestMCPUsesRunningWindow(t *testing.T) {

@@ -479,7 +479,7 @@ func (s *Semantic) addRelated(sh *SessionHits, m semMatch, q Query) {
 				if e.Kind == "tool" {
 					text = strings.TrimSpace(e.Tool + " " + e.Summary)
 				}
-				sh.Hits = append(sh.Hits, Hit{Event: ev, Field: "related", Snippet: snippet(text, q.words)})
+				sh.Hits = append(sh.Hits, Hit{Event: ev, Field: "related", Snippet: q.snippet(text, q.words)})
 				added++
 			}
 		}

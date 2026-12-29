@@ -361,7 +361,7 @@ func (m *mcpServer) searchSessions(query, project string, limit int) (string, er
 			break
 		}
 		n++
-		fmt.Fprintf(&b, "%d. %s\n   id %s · %s · %s · %d matching %s\n", n, oneLine(s.Title, 100), s.Key, s.Root,
+		fmt.Fprintf(&b, "%d. %s\n   id %s · %s · %s · %d matching %s\n", n, oneLine(Redact(s.Title), 100), s.Key, s.Root,
 			s.Ended.Local().Format("2006-01-02 15:04"), sh.Count, plural(sh.Count, "step", "steps"))
 		for _, h := range sh.Hits {
 			var t strings.Builder
@@ -422,7 +422,7 @@ func (m *mcpServer) listSessions(project, agent string, limit int) (string, erro
 		}
 		n++
 		fmt.Fprintf(&b, "%s  %s  %s\n    id %s · %s · %d %s, %d %s\n", s.Ended.Local().Format("2006-01-02 15:04"), s.Provider,
-			oneLine(s.Title, 100), s.Key, s.Root, s.Messages, plural(s.Messages, "message", "messages"), s.Edits, plural(s.Edits, "edit", "edits"))
+			oneLine(Redact(s.Title), 100), s.Key, s.Root, s.Messages, plural(s.Messages, "message", "messages"), s.Edits, plural(s.Edits, "edit", "edits"))
 	}
 	if total == 0 {
 		return "No sessions found.", nil
@@ -677,6 +677,7 @@ func (l *localSource) Search(q string, limit int) (SearchResult, error) {
 	l.idx.Scan(5 * time.Second)
 	l.srch.Sync()
 	pq := ParseQuery(q + " ")
+	pq.redact = true
 	res := l.srch.Run(pq, "", limit)
 	if l.sem != nil {
 		l.sem.Kick()
@@ -778,13 +779,17 @@ func (u *uiSource) Load(key string) (*Transcript, error) {
 
 func (u *uiSource) Search(q string, limit int) (SearchResult, error) {
 	// The trailing space: every word is a whole word, none a prefix still being typed.
-	args := url.Values{"q": {q + " "}, "limit": {fmt.Sprint(limit)}}
+	args := url.Values{"q": {q + " "}, "limit": {fmt.Sprint(limit)}, "redact": {"1"}}
 	// A window answers from what it has read so far. Give it a while to
 	// finish, since an agent wants every match, not the first few.
 	deadline := time.Now().Add(uiSearchWait)
 	for {
 		var r SearchResult
 		err := u.get(context.Background(), "/api/search", args, &r)
+		if err == nil && !r.Redacted {
+			// An older trail, whose snippets were cut with secrets still in them.
+			err = errors.New("trail window: can't redact search results")
+		}
 		if err != nil || !r.Building || time.Now().After(deadline) {
 			return r, err
 		}

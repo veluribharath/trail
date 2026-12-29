@@ -401,6 +401,7 @@ type Query struct {
 	text      string // the words and phrases as typed, without filters
 	narrowed  bool   // in:, tool: or file: was given; meaning search can't honor them
 	wordsOnly bool   // mode:words turns meaning search off for this query
+	redact    bool   // hide secrets in snippets
 }
 
 // ParseQuery reads plain words, "quoted phrases" and the filters in:, tool:,
@@ -523,10 +524,11 @@ func splitQuery(s string) []queryPart {
 // SearchResult is the answer to one query, grouped by session.
 type SearchResult struct {
 	Sessions []SessionHits `json:"sessions"`
-	More     bool          `json:"more"`     // more sessions matched than were returned
-	Indexed  int           `json:"indexed"`  // session files searched
-	Total    int           `json:"total"`    // session files known
-	Building bool          `json:"building"` // still reading transcripts
+	More     bool          `json:"more"`               // more sessions matched than were returned
+	Indexed  int           `json:"indexed"`            // session files searched
+	Total    int           `json:"total"`              // session files known
+	Building bool          `json:"building"`           // still reading transcripts
+	Redacted bool          `json:"redacted,omitempty"` // snippets were redacted
 
 	Semantic *SemanticStatus `json:"semantic,omitempty"` // set when trail runs with -semantic
 }
@@ -574,7 +576,7 @@ type candidate struct {
 // is set. At most limit sessions are returned, best first.
 func (s *Search) Run(q Query, only string, limit int) SearchResult {
 	s.mu.RLock()
-	res := SearchResult{Sessions: []SessionHits{}, Total: s.total, Indexed: s.total - s.pending, Building: s.pending > 0}
+	res := SearchResult{Sessions: []SessionHits{}, Total: s.total, Indexed: s.total - s.pending, Building: s.pending > 0, Redacted: q.redact}
 	slots, words := s.resolve(q)
 	if len(slots) == 0 {
 		s.mu.RUnlock()
@@ -813,7 +815,7 @@ func (s *Search) finish(c candidate, q Query, words []string) *SessionHits {
 			continue
 		}
 		seen[d.event] = true
-		sh.Hits = append(sh.Hits, Hit{Event: int(d.event), Field: fieldNames[d.field], Tool: d.tool, Snippet: snippet(text[at{int(d.event), d.field}], words)})
+		sh.Hits = append(sh.Hits, Hit{Event: int(d.event), Field: fieldNames[d.field], Tool: d.tool, Snippet: q.snippet(text[at{int(d.event), d.field}], words)})
 		if len(sh.Hits) == hitsPerSession {
 			break
 		}
@@ -868,6 +870,15 @@ func (s *Search) transcriptAt(path, key, stamp string) *Transcript {
 		s.cache = s.cache[1:]
 	}
 	return t
+}
+
+// snippet cuts text to its first match. Secrets go first: the cut can drop the
+// name that gives one away, or so much of a key that no pattern knows it.
+func (q Query) snippet(text string, words []string) []Segment {
+	if q.redact {
+		text = Redact(text)
+	}
+	return snippet(text, words)
 }
 
 // snippet cuts a window of text around the first matched word and marks every

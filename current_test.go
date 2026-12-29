@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The fixtures in testdata/current are hand-written in the shape Codex 0.180
@@ -396,6 +398,33 @@ func TestCurrentModelsPriced(t *testing.T) {
 	for _, m := range []string{"claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5-2", "claude-mythos-5-2", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"} {
 		if prices.lookup(m) == nil {
 			t.Errorf("%s has no price", m)
+		}
+	}
+}
+
+// Only a real shell's -c is unwrapped to the command it runs.
+func TestCodexShellUnwrap(t *testing.T) {
+	for _, c := range []struct {
+		argv []string
+		want string
+	}{
+		{[]string{"/bin/bash", "-lc", "go test ./..."}, "go test ./..."},
+		{[]string{"zsh", "-c", "ls"}, "ls"},
+		{[]string{"/usr/bin/fish", "-c", "ls"}, "ls"},
+		{[]string{"pwsh", "-Command", "ls"}, "ls"},
+		{[]string{"ssh", "-i", "key.pem"}, "ssh -i key.pem"},
+		{[]string{"trash", "-f", "old.txt"}, "trash -f old.txt"},
+		{[]string{"bash", "-x", "run.sh"}, "bash -x run.sh"},
+		{[]string{"ssh", "-c", "aes128-ctr"}, "ssh -c aes128-ctr"},
+	} {
+		cmd, _ := json.Marshal(c.argv)
+		tr := &Transcript{Session: &Session{}}
+		(&codexProvider{}).addDone(tr, &codexDone{Type: "CommandExecution", ID: "x", Command: cmd}, time.Time{}, true, map[string]int{}, map[string]bool{}, map[string]bool{})
+		if e := tr.Events[0]; e.Summary != c.want || e.Input != "$ "+c.want {
+			t.Errorf("%v: summary %q, input %q", c.argv, e.Summary, e.Input)
+		}
+		if s, _ := shellSummary(c.argv); s != c.want {
+			t.Errorf("%v: a direct call shows %q", c.argv, s)
 		}
 	}
 }

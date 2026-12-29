@@ -123,6 +123,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		limit = 30
 	}
 	q, only := ParseQuery(r.URL.Query().Get("q")), r.URL.Query().Get("id")
+	q.redact = r.URL.Query().Get("redact") == "1"
 	res := s.search.Run(q, only, limit)
 	if s.semantic != nil {
 		s.semantic.Kick()

@@ -2,6 +2,7 @@ package main
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -14,12 +15,39 @@ import (
 const redacted = "[redacted]"
 
 type redactRule struct {
+	// has, when set, skips text that holds none of these: a plain search is
+	// far quicker than the pattern.
+	has []string
+	// in, when set, finds the commands the rule looks inside.
+	in *regexp.Regexp
 	re *regexp.Regexp
-	// group is the submatch that holds the secret; 0 is the whole match.
+	// group is the submatch that holds the secret, or the first of several
+	// ways to write it; 0 is the whole match.
 	group int
 	// keep, when set, vetoes a match that only looks like a secret.
 	keep func(secret string) bool
 }
+
+// quoted is a value in quotes, or in the escaped quotes of a command inside
+// JSON, to the closing quote or the end of the line. It can't start with what
+// follows a closing quote in code, as in "PASSWORD=" + x.
+const quoted = `(?:\\"([^\s,;)+\]}"\\][^"\\\n]+)|"([^\s,;)+\]}"\\](?:[^"\\\n]|\\.)+)|'([^\s,;)+\]}'][^'\n]+))`
+
+const (
+	envPassword = `\b(?:[A-Z][A-Z0-9_]*_)?(?:[A-Z0-9]*PASSWORD|PASSWD|PASSPHRASE)=`
+	envToken    = `\b(?:(?:[A-Z][A-Z0-9_]*)?(?:SECRET|TOKEN)|[A-Z][A-Z0-9_]*_KEY)=`
+	secretName  = `(?i)[A-Za-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|auth)[A-Za-z0-9_-]*["']?\s*(?::=|=|:)\s*`
+	curlUser    = `\s(?:-[A-Za-z#]*[uU]|--user|--proxy-user)[\s=]*`
+	// The rest of a command: to the end of the line, a pipe or the next
+	// command, stepping over quoted text and continued lines.
+	cmdRest = `\b(?:\\\n|"[^"]*"|'[^']*'|[^\n|;&])*`
+)
+
+var (
+	mysqlCmd  = regexp.MustCompile(`\b(?:mysql|mysqldump|mysqladmin|mysqlimport|mariadb|mariadb-dump|mariadb-admin)` + cmdRest)
+	curlCmd   = regexp.MustCompile(`\bcurl` + cmdRest)
+	firstWord = regexp.MustCompile("^[^\\s\"'`,;(){}\\[\\]<>]*")
+)
 
 var redactRules = []redactRule{
 	// A PEM private key, to its END line or, when the text was cut, to the end.
@@ -39,17 +67,31 @@ var redactRules = []redactRule{
 	// In a header, whatever follows the scheme is the credential.
 	{re: regexp.MustCompile(`(?i)\bauthorization["']?\s*[:=]\s*["']?(?:bearer|basic|token)\s+([A-Za-z0-9._~+/=-]{8,})`), group: 1, keep: placeholder},
 	{re: regexp.MustCompile(`(?i)\b(?:bearer|basic|token)\s+([A-Za-z0-9._~+/=-]{12,})`), group: 1, keep: func(v string) bool { return wordLike(v) && !longRun.MatchString(v) }},
-	// Passwords given on a command line.
-	{re: regexp.MustCompile(`\b(?:mysql|mysqldump|mysqladmin|mysqlimport|mariadb|mariadb-dump|mariadb-admin)\b(?:\\\n|[^\n|;&])*?\s-p["']?([^\s"']+)`), group: 1, keep: placeholder},
-	{re: regexp.MustCompile(`\bsshpass\s+-p\s*["']?([^\s"']+)`), group: 1, keep: placeholder},
-	{re: regexp.MustCompile(`\bcurl\b(?:\\\n|[^\n|;&])*?\s(?:-u|-U|--user|--proxy-user)[\s=]*["']?[^\s:"']+:([^\s"']+)`), group: 1, keep: placeholder},
-	{re: regexp.MustCompile(`(?i)\s--?(?:password|passwd)=["']?([^\s"']{3,})`), group: 1, keep: placeholder},
+	// Passwords given on a command line. Each pair takes a quoted value whole,
+	// spaces and all, then a bare one up to the next space.
+	{has: []string{"mysql", "mariadb"}, in: mysqlCmd, re: regexp.MustCompile(`\s-p` + quoted), group: 1, keep: placeholder},
+	{has: []string{"mysql", "mariadb"}, in: mysqlCmd, re: regexp.MustCompile(`\s-p["']?([^\s"']+)`), group: 1, keep: placeholder},
+	{has: []string{"sshpass"}, re: regexp.MustCompile(`\bsshpass\s+-p\s*` + quoted), group: 1, keep: placeholder},
+	{has: []string{"sshpass"}, re: regexp.MustCompile(`\bsshpass\s+-p\s*["']?([^\s"']+)`), group: 1, keep: placeholder},
+	{has: []string{"curl"}, in: curlCmd, re: regexp.MustCompile(curlUser + `(?:\\"[^\s:"'\\]+:([^"\\\n]+)|"[^\s:"'\\]+:((?:[^"\\\n]|\\.)+)|'[^\s:"'\\]+:([^'\n]+))`), group: 1, keep: placeholder},
+	{has: []string{"curl"}, in: curlCmd, re: regexp.MustCompile(curlUser + `[^\s:"'\\]+:` + quoted), group: 1, keep: placeholder},
+	{has: []string{"curl"}, in: curlCmd, re: regexp.MustCompile(curlUser + `["']?[^\s:"']+:([^\s"']+)`), group: 1, keep: placeholder},
+	{re: regexp.MustCompile(`(?i)(?:^|[\s"'` + "`" + `(\[,=])--?(?:password|passwd)(?:=|\s+)` + quoted), group: 1, keep: placeholder},
+	{re: regexp.MustCompile(`(?i)(?:^|[\s"'` + "`" + `(\[,=])--?(?:password|passwd)=["']?([^\s"']{3,})`), group: 1, keep: placeholder},
 	// Environment variables. NAME=value with a name like this is a setting,
 	// not code, so an ordinary word is a secret too.
-	{re: regexp.MustCompile(`\b(?:[A-Z][A-Z0-9_]*_)?(?:[A-Z0-9]*PASSWORD|PASSWD|PASSPHRASE)=["']?([^\s"'` + "`" + `;,(){}\[\]<>]{3,})`), group: 1, keep: placeholder},
-	{re: regexp.MustCompile(`\b[A-Z][A-Z0-9_]*(?:SECRET|TOKEN|_KEY)=["']?([^\s"'` + "`" + `;,(){}\[\]<>]{4,})`), group: 1, keep: func(v string) bool { return placeholder(v) || strings.Trim(v, "0123456789") == "" }},
+	{has: []string{"PASSW", "PASSPHRASE="}, re: regexp.MustCompile(envPassword + quoted), group: 1, keep: placeholder},
+	{has: []string{"PASSW", "PASSPHRASE="}, re: regexp.MustCompile(envPassword + `["']?([^\s"'` + "`" + `;,(){}\[\]<>]{3,})`), group: 1, keep: placeholder},
+	{has: []string{"SECRET=", "TOKEN=", "_KEY="}, re: regexp.MustCompile(envToken + quoted), group: 1, keep: func(v string) bool { return placeholder(v) || strings.Trim(v, "0123456789") == "" }},
+	{has: []string{"SECRET=", "TOKEN=", "_KEY="}, re: regexp.MustCompile(envToken + `["']?([^\s"'` + "`" + `;,(){}\[\]<>]{4,})`), group: 1, keep: func(v string) bool { return placeholder(v) || strings.Trim(v, "0123456789") == "" }},
 	// key = value, key: value, KEY=value, "key": "value" for names that say secret.
-	{re: regexp.MustCompile(`(?i)[A-Za-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|auth)[A-Za-z0-9_-]*["']?\s*(?::=|=|:)\s*["']?([^\s"'` + "`" + `,;(){}\[\]<>]{6,})`), group: 1, keep: wordLike},
+	// A quoted value is often a message ("Enter your password"), so its first
+	// word has to look like a secret for the rest to go with it.
+	{re: regexp.MustCompile(secretName + quoted), group: 1, keep: func(v string) bool {
+		first := firstWord.FindString(v)
+		return len(first) < 6 || wordLike(first)
+	}},
+	{re: regexp.MustCompile(secretName + `["']?([^\s"'` + "`" + `,;(){}\[\]<>]{6,})`), group: 1, keep: wordLike},
 	// A long run that mixes upper case, lower case and digits is almost
 	// always a key. Git hashes are lower case and survive.
 	{re: regexp.MustCompile(`[A-Za-z0-9+=-]{32,}`), keep: notRandom},
@@ -67,6 +109,16 @@ func Redact(s string) string {
 }
 
 func (r redactRule) apply(s string) string {
+	if r.has != nil && !slices.ContainsFunc(r.has, func(h string) bool { return strings.Contains(s, h) }) {
+		return s
+	}
+	if r.in == nil {
+		return r.hide(s)
+	}
+	return r.in.ReplaceAllStringFunc(s, r.hide)
+}
+
+func (r redactRule) hide(s string) string {
 	ms := r.re.FindAllStringSubmatchIndex(s, -1)
 	if ms == nil {
 		return s
@@ -74,7 +126,11 @@ func (r redactRule) apply(s string) string {
 	var b strings.Builder
 	last := 0
 	for _, m := range ms {
-		start, end := m[2*r.group], m[2*r.group+1]
+		g := r.group
+		for g > 0 && 2*g+3 < len(m) && m[2*g] < 0 {
+			g++ // the next way of writing the value
+		}
+		start, end := m[2*g], m[2*g+1]
 		if start < 0 || start < last || (r.keep != nil && r.keep(s[start:end])) {
 			continue
 		}

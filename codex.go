@@ -609,8 +609,8 @@ func (p *codexProvider) addDone(t *Transcript, d *codexDone, ts time.Time, full 
 			argv = []string{one}
 		}
 		cmd := strings.Join(argv, " ")
-		if len(argv) == 3 && strings.HasPrefix(argv[1], "-") && strings.HasSuffix(argv[0], "sh") {
-			cmd = argv[2]
+		if script, ok := shellScript(argv); ok {
+			cmd = script
 		}
 		ev.Tool, ev.Summary = "exec_command", oneLine(cmd, 120)
 		ev.Input, ev.Output = clip("$ "+cmd, maxToolText), clip(d.Output, maxToolText)
@@ -727,6 +727,19 @@ func codexCall(it codexItem) (name, input, summary, patch string) {
 	return
 }
 
+var (
+	shellName = regexp.MustCompile(`(?i)^(?:.*[/\\])?(?:(?:ba|z|da|k|fi)?sh|pwsh|powershell)(?:\.exe)?$`)
+	shellFlag = regexp.MustCompile(`^(?:-[a-z]*c|-(?i:command))$`)
+)
+
+// shellScript returns what a shell was asked to run: "ls" for bash -lc ls.
+func shellScript(argv []string) (string, bool) {
+	if len(argv) == 3 && shellName.MatchString(argv[0]) && shellFlag.MatchString(argv[1]) {
+		return argv[2], true
+	}
+	return "", false
+}
+
 // shellSummary recognises apply_patch invoked through the shell tool, either
 // as ["apply_patch", "<patch>"] or a heredoc inside "bash -lc".
 func shellSummary(argv []string) (summary, patch string) {
@@ -742,8 +755,8 @@ func shellSummary(argv []string) (summary, patch string) {
 		return patchSummary(body), body
 	}
 	cmd := joined
-	if len(argv) == 3 && (argv[0] == "bash" || argv[0] == "zsh" || argv[0] == "sh") && strings.HasPrefix(argv[1], "-") {
-		cmd = argv[2]
+	if script, ok := shellScript(argv); ok {
+		cmd = script
 	}
 	return oneLine(cmd, 120), ""
 }
