@@ -73,13 +73,16 @@ type Session struct {
 	// (Codex's session index) are layered on top by applyName, so a rename
 	// shows up without re-parsing the transcript.
 	fileTitle, fileKind string
-	Started             time.Time `json:"started"`
-	Ended               time.Time `json:"ended"`
-	Messages            int       `json:"messages"` // user + assistant text turns
-	Edits               int       `json:"edits"`    // file changes recorded in the transcript
-	Files               []string  `json:"files,omitempty"`
-	Resume              string    `json:"resume,omitempty"`
-	Usage               *Usage    `json:"usage,omitempty"` // nil when the session recorded no token counts
+	// inherited counts the edits a forked session copied from the one it was
+	// forked from. Totals over many sessions leave them out.
+	inherited int
+	Started   time.Time `json:"started"`
+	Ended     time.Time `json:"ended"`
+	Messages  int       `json:"messages"` // user + assistant text turns
+	Edits     int       `json:"edits"`    // file changes recorded in the transcript
+	Files     []string  `json:"files,omitempty"`
+	Resume    string    `json:"resume,omitempty"`
+	Usage     *Usage    `json:"usage,omitempty"` // nil when the session recorded no token counts
 }
 
 // Transcript is a session with its full event stream.
@@ -88,8 +91,9 @@ type Transcript struct {
 	Events  []Event      `json:"events"`
 	Changes []FileChange `json:"changes"`
 	// Size is how many bytes of the session file were read: every complete
-	// line at the time. Live updates continue from it. For sessions that
-	// aren't line files it is a token of the session's stamp instead.
+	// line at the time, plus those of its subagents' files. Live updates
+	// continue from it. For sessions that aren't line files it is a token of
+	// the session's stamp instead.
 	Size int64 `json:"size"`
 }
 
@@ -107,6 +111,7 @@ type Event struct {
 	Changes   []int     `json:"changes,omitempty"`   // indices into Transcript.Changes
 	Usage     *Usage    `json:"usage,omitempty"`     // the model response that ended with this event
 	callID    string
+	inherited bool // copied from the session this one was forked from
 }
 
 // FileChange is an edit the agent made, as recorded in its own transcript.
@@ -118,6 +123,8 @@ type FileChange struct {
 	Time   time.Time `json:"time,omitempty"`
 	Event  int       `json:"event"`
 	Hunks  []Hunk    `json:"hunks"`
+
+	inherited bool // copied from the session this one was forked from
 }
 
 // Hunk is a before/after pair. The UI computes the line diff.
@@ -172,10 +179,16 @@ func relTo(base, p string) string {
 	if base == "" || !filepath.IsAbs(p) {
 		return p
 	}
-	if r, err := filepath.Rel(base, p); err == nil && !strings.HasPrefix(r, "..") {
+	if r, err := filepath.Rel(base, p); err == nil && !outside(r) {
 		return filepath.ToSlash(r)
 	}
 	return p
+}
+
+// outside says whether a path filepath.Rel returned leaves its base. A name
+// that only starts with dots ("..env") doesn't.
+func outside(rel string) bool {
+	return rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // finish fills the derived summary fields once events and changes are known.
@@ -188,10 +201,13 @@ func (t *Transcript) finish() {
 		t.Changes = []FileChange{}
 	}
 	s := t.Session
-	s.Edits = len(t.Changes)
+	s.Edits, s.inherited = len(t.Changes), 0
 	seen := map[string]bool{}
 	s.Files = s.Files[:0]
 	for _, c := range t.Changes {
+		if c.inherited {
+			s.inherited++
+		}
 		if !seen[c.Rel] {
 			seen[c.Rel] = true
 			s.Files = append(s.Files, c.Rel)
@@ -227,6 +243,60 @@ func (t *Transcript) addChange(c FileChange, ev int) {
 	if ev >= 0 && ev < len(t.Events) {
 		t.Events[ev].Changes = append(t.Events[ev].Changes, len(t.Changes)-1)
 	}
+}
+
+// addSidechain puts a subagent's events into its parent, after the parent's
+// events up to the time the subagent started.
+func (t *Transcript) addSidechain(c *Transcript) {
+	for i := range c.Changes {
+		c.Changes[i].Rel = relTo(t.Session.Cwd, c.Changes[i].Path)
+	}
+	start := c.Session.Started
+	pos := len(t.Events)
+	for i, e := range t.Events {
+		if !start.IsZero() && !e.Sidechain && e.Time.After(start) {
+			pos = i
+			break
+		}
+	}
+	for i := range c.Events {
+		c.Events[i].Sidechain = true
+	}
+	t.insert(pos, c)
+	t.touch(c.Session.Started)
+	t.touch(c.Session.Ended)
+	if u := c.Session.Usage; u != nil {
+		if t.Session.Usage == nil {
+			t.Session.Usage = &Usage{}
+		}
+		t.Session.Usage.add(*u)
+	}
+}
+
+// insert puts c's events before t's event at pos, and c's changes after t's,
+// keeping each event and its changes pointing at one another.
+func (t *Transcript) insert(pos int, c *Transcript) {
+	n, base := len(c.Events), len(t.Changes)
+	for i := range t.Changes {
+		if t.Changes[i].Event >= pos {
+			t.Changes[i].Event += n
+		}
+	}
+	for i := range c.Events {
+		for k := range c.Events[i].Changes {
+			c.Events[i].Changes[k] += base
+		}
+	}
+	for _, ch := range c.Changes {
+		if ch.Event >= 0 {
+			ch.Event += pos
+		}
+		t.Changes = append(t.Changes, ch)
+	}
+	events := make([]Event, 0, len(t.Events)+n)
+	events = append(events, t.Events[:pos]...)
+	events = append(events, c.Events...)
+	t.Events = append(events, t.Events[pos:]...)
 }
 
 func (t *Transcript) touch(ts time.Time) {

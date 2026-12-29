@@ -87,7 +87,7 @@ func SessionCommits(ctx context.Context, t *Transcript) CommitsResult {
 			if d, err := filepath.EvalSymlinks(filepath.Dir(p)); err == nil {
 				p = filepath.Join(d, filepath.Base(p))
 			}
-			if r, err := filepath.Rel(res.Toplevel, p); err == nil && !strings.HasPrefix(r, "..") {
+			if r, err := filepath.Rel(res.Toplevel, p); err == nil && !outside(r) {
 				edited[filepath.ToSlash(r)] = true
 			}
 		}

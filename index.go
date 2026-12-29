@@ -142,6 +142,16 @@ func (x *Index) Scan(maxAge time.Duration) []ProviderStatus {
 		paths, err := p.Discover()
 		if err != nil {
 			st.Error = err.Error()
+			// The provider couldn't be read this time (a locked database,
+			// say), which doesn't mean its sessions are gone: keep the ones
+			// from the last scan that could.
+			x.mu.Lock()
+			for path, e := range x.entries {
+				if e.sess.Provider == p.Name() {
+					live[path] = true
+				}
+			}
+			x.mu.Unlock()
 		}
 		x.mu.Lock()
 		x.errs[p.Name()] = st.Error
@@ -252,11 +262,19 @@ func sessionStamp(p Provider, path string) (string, bool) {
 	if st, ok := p.(sessionStamper); ok {
 		return st.Stamp(path)
 	}
-	fi, err := os.Stat(path)
-	if err != nil {
+	if _, err := os.Stat(path); err != nil {
 		return "", false
 	}
-	return strconv.FormatInt(fi.Size(), 10) + "@" + strconv.FormatInt(fi.ModTime().UnixNano(), 10), true
+	return fileStamp(path), true
+}
+
+// fileStamp is a file's size and mtime, or "-" when it can't be read.
+func fileStamp(path string) string {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return "-"
+	}
+	return strconv.FormatInt(fi.Size(), 10) + "@" + strconv.FormatInt(fi.ModTime().UnixNano(), 10)
 }
 
 // Sessions returns a snapshot of every indexed session, newest first. They are
@@ -313,7 +331,8 @@ func (x *Index) Load(key string) (*Transcript, error) {
 				}
 				t, err = lp.ParseLines(bytes.NewReader(b), s.Path, true)
 				if t != nil {
-					t.Size = int64(len(b))
+					// ParseLines has counted any subagent files it read.
+					t.Size += int64(len(b))
 				}
 			} else {
 				// Read the stamp first: if the session changes during the

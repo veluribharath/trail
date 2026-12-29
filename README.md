@@ -60,11 +60,12 @@ make build
 ./trail recall "why is the db locked in tests"   # what the recall hook would add to this prompt, and exit
 ```
 
-On a remote dev box, `./trail -host 0.0.0.0` and open the port from your laptop. Transcripts often contain secrets, so only do this on a network you trust (or tunnel the port over SSH instead).
+On a remote dev box, `./trail -host 0.0.0.0` and open the port from your laptop. Transcripts often contain secrets, so only do this on a network you trust (or tunnel the port over SSH instead). trail answers to IP addresses, `localhost`, the `-host` name and, when other machines can reach it, this machine's own host name. If you open it by another name, such as a DNS alias, add `-allow-host that.name`; refusing the rest keeps a website from pointing its own name at trail and reading your transcripts.
 
 | Flag | Default |
 | --- | --- |
 | `-host` | `127.0.0.1` |
+| `-allow-host` | none: extra host names the page may be opened by |
 | `-port` | `7878` |
 | `-claude-dir` | `$CLAUDE_CONFIG_DIR` or `~/.claude` |
 | `-codex-dir` | `$CODEX_HOME` or `~/.codex` |
@@ -89,8 +90,8 @@ On a remote dev box, `./trail -host 0.0.0.0` and open the port from your laptop.
 
 | Agent | Location | Edits shown as diffs |
 | --- | --- | --- |
-| Claude Code | `~/.claude/projects/<folder>/<id>.jsonl` | `Edit`, `MultiEdit`, `Write` |
-| Codex | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` (current and legacy formats) | `apply_patch`, direct or through the shell tool |
+| Claude Code | `~/.claude/projects/<folder>/<id>.jsonl` | `Edit`, `MultiEdit`, `Write`; subagents are shown inside their session |
+| Codex | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` (current and legacy formats) | `apply_patch`, direct, through the shell tool or from the `exec` tool; subagent sessions are shown inside their parent, and a fork starts with the history it continues |
 | OpenCode | `~/.local/share/opencode/opencode.db` (OpenCode 1.2 and later) | `edit`, `write`, `apply_patch`; subagent sessions are shown inside their parent |
 | Gemini CLI | `~/.gemini/tmp/<project>/chats/session-*.jsonl` (and older `.json` sessions) | `replace`, `write_file` (a real before/after, since Gemini CLI records the old file); subagent runs aren't shown yet |
 | Kiro CLI | `~/.kiro/sessions/cli/<id>.jsonl` (CLI 2.x), `~/.kiro/sessions/<workspace>/sess_<id>/` (V3 and the Kiro IDE), and headless and 1.x conversations in `kiro-cli/data.sqlite3` | `write`/`fs_write` (create, str_replace, insert, append), `str_replace`, `fs_append`, `delete_file`; subagent sessions are shown inside their parent |
@@ -144,7 +145,7 @@ Every agent records how many tokens each model response used, and trail adds the
 
 The dollar figures are **API-equivalent**: what the same tokens cost at the provider's API list prices. On a Claude or ChatGPT subscription you pay a flat fee instead, and on Bedrock or Vertex prices differ. Click *Show tokens* in a session header to show token counts everywhere instead; trail remembers the choice.
 
-Each response is priced on its own, at its own model's rates, because cache pricing varies by model and some models charge more for long prompts (Claude Haiku 5.5 past 100K prompt tokens, GPT-5.5 past 272K, Gemini Pro past 200K). Claude's 5-minute and 1-hour cache writes, fast mode, US-only inference and web searches are priced as well. Usage in Claude Code subagent transcripts counts toward their session.
+Each response is priced on its own, at its own model's rates, because cache pricing varies by model and some models charge more for long prompts (Claude Haiku 5.5 past 100K prompt tokens, GPT-5.5 and GPT-6.3 Astra past 272K, Gemini Pro past 200K). Claude's 5-minute and 1-hour cache writes, fast mode, US-only inference and web searches are priced as well. Usage in Claude Code subagent transcripts counts toward their session.
 
 Prices ship inside trail (`prices.json`, dated) and trail never fetches them. `./trail -prices` prints the table. To add a model or change a rate, put a `prices.json` in trail's config directory (`~/Library/Application Support/trail/` on macOS, `~/.config/trail/` on Linux) in the same shape; its entries replace the bundled ones for the models they list:
 
@@ -188,7 +189,7 @@ How a line is matched:
 - Agents also write files from the shell (a heredoc, `sed -i`, a script). When no edit matches, a shell command that names the file and contains the line is shown as a weaker "probably" match.
 - A line no session's log contains is shown as not from a session. A person wrote it, or the session's log is gone.
 
-The browser view only reads files inside folders your sessions ran in.
+The browser view only reads files your sessions edited, or inside project folders they ran in. A session run in your home folder doesn't open up the rest of it, and credential folders such as `.ssh` and `.aws` are never read.
 
 ## Export a session
 
@@ -203,7 +204,7 @@ In the browser, open a session and choose Export, then Download HTML; your brows
 
 `trail -list` prints session ids. trail writes the file you name and nothing else; it's created readable only by you.
 
-Transcripts can contain secrets: API keys, tokens, environment variables, file contents and command output. Add `-redact` to replace the ones trail recognises with `[redacted]` in the transcript, commit messages and patches (cloud provider keys, GitHub, GitLab, Slack, Stripe and model-provider tokens, JWTs, private keys, passwords in URLs, and values assigned to names like `password`, `secret` or `api_key`). It's pattern matching, so read the file before you share it either way. The file itself can't make any network request: its content security policy blocks everything but its own inlined script, styles and fonts, so opening it never loads or sends anything. Commits made in the session's window that don't touch its files are left out.
+Transcripts can contain secrets: API keys, tokens, environment variables, file contents and command output. The export dialog hides the ones trail recognises unless you untick Hide keys and passwords; on the command line, add `-redact`. They become `[redacted]` in the transcript, your notes, commit messages and patches (cloud provider keys, GitHub, GitLab, Slack, Stripe and model-provider tokens, JWTs, private keys, passwords in URLs and on `mysql`, `curl` and `sshpass` command lines, and values assigned to names like `password`, `secret` or `api_key`). It's pattern matching, so read the file before you share it either way. The file itself can't make any network request: its content security policy blocks everything but its own inlined script, styles and fonts, so opening it never loads or sends anything. Commits made in the session's window that don't touch its files are left out.
 
 ## Let your agent search past sessions (MCP)
 

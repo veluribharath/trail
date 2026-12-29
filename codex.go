@@ -2,11 +2,14 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +24,18 @@ type codexProvider struct {
 	namesSize int64
 	namesMod  time.Time
 	names     map[string]string
+
+	threadsMu sync.Mutex
+	heads     map[string]codexHead // by path: how each rollout starts
+	paths     map[string]string    // thread id -> path
+	children  map[string][]string  // path -> its subagents' rollouts
+}
+
+// codexHead is what a rollout's first line says about where it came from. A
+// subagent's names the thread that started it, and a fork's names the thread
+// it continues.
+type codexHead struct {
+	id, parent string
 }
 
 // SessionNames reads <dir>/session_index.jsonl, where Codex records thread
@@ -80,7 +95,91 @@ func (p *codexProvider) Discover() ([]string, error) {
 		}
 		return nil
 	})
-	return out, err
+	return p.link(out), err
+}
+
+// link works out which rollouts are subagents of others, and returns the rest:
+// a subagent is shown inside the session that started it. One whose parent is
+// gone stays a session of its own.
+func (p *codexProvider) link(files []string) []string {
+	p.threadsMu.Lock()
+	defer p.threadsMu.Unlock()
+	heads := make(map[string]codexHead, len(files))
+	paths := make(map[string]string, len(files))
+	for _, f := range files {
+		h, ok := p.heads[f]
+		if !ok {
+			if h, ok = readCodexHead(f); !ok {
+				continue // still being created; look again next time
+			}
+		}
+		heads[f] = h
+		if h.id != "" {
+			paths[h.id] = f
+		}
+	}
+	children := map[string][]string{}
+	var out []string
+	for _, f := range files {
+		// A subagent can start subagents: file them all under the first.
+		top := f
+		for hops := 0; hops < 16; hops++ {
+			up := paths[heads[top].parent]
+			if up == "" || up == top {
+				break
+			}
+			top = up
+		}
+		if top == f || heads[top].parent != "" && paths[heads[top].parent] != "" {
+			out = append(out, f)
+			continue
+		}
+		children[top] = append(children[top], f)
+	}
+	p.heads, p.paths, p.children = heads, paths, children
+	return out
+}
+
+// subagents lists the rollouts of the subagents a session started.
+func (p *codexProvider) subagents(path string) []string {
+	p.threadsMu.Lock()
+	defer p.threadsMu.Unlock()
+	return p.children[path]
+}
+
+func readCodexHead(path string) (h codexHead, ok bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return h, false
+	}
+	defer f.Close()
+	line, err := bufio.NewReaderSize(io.LimitReader(f, 64<<20), 64<<10).ReadBytes('\n')
+	if err != nil && !json.Valid(line) {
+		return h, false
+	}
+	var ln codexLine
+	var m codexItem
+	if json.Unmarshal(line, &ln) != nil {
+		return h, true
+	}
+	if ln.Type != "session_meta" {
+		return codexHead{id: ln.ID}, true // legacy: the meta is the line itself
+	}
+	json.Unmarshal(ln.Payload, &m)
+	return codexHead{id: m.ID, parent: m.parent()}, true
+}
+
+// Stamp covers the subagents' rollouts too: what they do is part of the
+// session.
+func (p *codexProvider) Stamp(path string) (string, bool) {
+	if _, err := os.Stat(path); err != nil {
+		return "", false
+	}
+	stamp := fileStamp(path)
+	for _, f := range p.subagents(path) {
+		stamp += ";" + fileStamp(f)
+	}
+	return stamp, true
 }
 
 type codexLine struct {
@@ -90,6 +189,8 @@ type codexLine struct {
 	// Legacy rollouts (before the typed envelope) put the session meta on the
 	// first line and response items directly on later lines.
 	ID string `json:"id"`
+	// Position in the thread, which goes on counting in a fork's own file.
+	Ordinal int64 `json:"ordinal"`
 }
 
 type codexItem struct {
@@ -112,6 +213,18 @@ type codexItem struct {
 		Branch string `json:"branch"`
 	} `json:"git"`
 	Timestamp string `json:"timestamp"`
+	// session_meta of a subagent. Its rollout opens with a copy of the
+	// parent's history, up to HistoryStart.
+	ParentThread string          `json:"parent_thread_id"`
+	Source       json.RawMessage `json:"source"`
+	HistoryStart int64           `json:"subagent_history_start_ordinal"`
+	// session_meta of a fork, whose rollout holds only what came after it.
+	HistoryBase *struct {
+		Thread string `json:"thread_id"`
+		End    int64  `json:"end_ordinal_exclusive"`
+	} `json:"history_base"`
+	// event_msg item_completed
+	Item *codexDone `json:"item"`
 	// event_msg token_count
 	Info *struct {
 		Total *codexTokens `json:"total_token_usage"`
@@ -119,11 +232,85 @@ type codexItem struct {
 	} `json:"info"`
 }
 
-// codexTokens follows the Responses API: input includes cached input, and
-// output includes reasoning.
+// parent is the thread that started this one as a subagent, or "".
+func (it *codexItem) parent() string {
+	if it.ParentThread != "" {
+		return it.ParentThread
+	}
+	var src struct {
+		Subagent struct {
+			Spawn struct {
+				Parent string `json:"parent_thread_id"`
+			} `json:"thread_spawn"`
+		} `json:"subagent"`
+	}
+	json.Unmarshal(it.Source, &src) // "cli" and other plain strings don't fit
+	return src.Subagent.Spawn.Parent
+}
+
+// codexDone is something Codex itself did for a tool call. Newer models get
+// one tool, exec, that runs JavaScript, and edit files and run commands from
+// inside it, so these items are the clean record of what happened. Direct
+// calls get one too, under the call's own id.
+type codexDone struct {
+	Type    string `json:"type"` // FileChange, CommandExecution and others
+	ID      string `json:"id"`
+	Status  string `json:"status"`
+	Changes map[string]struct {
+		Type     string `json:"type"` // add, update or delete
+		Content  string `json:"content"`
+		Diff     string `json:"unified_diff"`
+		MovePath string `json:"move_path"`
+	} `json:"changes"`
+	Stdout   string          `json:"stdout"`
+	Stderr   string          `json:"stderr"`
+	Command  json.RawMessage `json:"command"`
+	Output   string          `json:"aggregated_output"`
+	ExitCode *int            `json:"exit_code"`
+}
+
+func (d *codexDone) failed() bool {
+	return d.Status == "failed" || d.Status == "declined" || d.ExitCode != nil && *d.ExitCode != 0
+}
+
+// fileChanges lists what a FileChange item did, in path order.
+func (d *codexDone) fileChanges() []FileChange {
+	paths := make([]string, 0, len(d.Changes))
+	for path := range d.Changes {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	var out []FileChange
+	for _, path := range paths {
+		c := d.Changes[path]
+		switch c.Type {
+		case "add":
+			out = append(out, FileChange{Path: path, Op: "add", Hunks: []Hunk{{New: strings.TrimSuffix(c.Content, "\n")}}})
+		case "delete":
+			out = append(out, FileChange{Path: path, Op: "delete"})
+		case "update":
+			// The diff's hunks have the same shape as apply_patch's.
+			patch := parsePatch("*** Begin Patch\n*** Update File: "+path+"\n"+c.Diff+"\n*** End Patch", "")
+			if len(patch) == 0 {
+				continue
+			}
+			ch := patch[0]
+			ch.Path = path
+			if c.MovePath != "" {
+				ch.Op, ch.MoveTo = "move", c.MovePath
+			}
+			out = append(out, ch)
+		}
+	}
+	return out
+}
+
+// codexTokens follows the Responses API: input includes cached input and
+// cache writes, and output includes reasoning.
 type codexTokens struct {
 	Input     int64 `json:"input_tokens"`
 	Cached    int64 `json:"cached_input_tokens"`
+	Written   int64 `json:"cache_write_input_tokens"`
 	Output    int64 `json:"output_tokens"`
 	Reasoning int64 `json:"reasoning_output_tokens"`
 	Total     int64 `json:"total_tokens"`
@@ -132,7 +319,8 @@ type codexTokens struct {
 func (c *codexTokens) step(model string) step {
 	st := step{model: model}
 	st.CacheRead = min(c.Cached, c.Input)
-	st.Input = c.Input - st.CacheRead
+	st.CacheWrite = min(c.Written, c.Input-st.CacheRead)
+	st.Input = c.Input - st.CacheRead - st.CacheWrite
 	st.Output, st.Reasoning = c.Output, c.Reasoning
 	return st
 }
@@ -147,9 +335,53 @@ func (p *codexProvider) Parse(path string, full bool) (*Transcript, error) {
 }
 
 func (p *codexProvider) ParseLines(f io.Reader, path string, full bool) (*Transcript, error) {
+	t, err := p.parseRollout(f, path, full, 0, 0)
+	for _, name := range p.subagents(path) {
+		b, rerr := readComplete(name)
+		if rerr != nil {
+			continue
+		}
+		t.Size += int64(len(b))
+		if c, _ := p.parseRollout(bytes.NewReader(b), name, full, 0, 0); c != nil {
+			t.addSidechain(c)
+		}
+	}
+	t.finish()
+	return t, err
+}
 
+// addBase puts the history a fork continues in front of it. Those steps belong
+// to the original session, which counts their usage and edits.
+func (p *codexProvider) addBase(t *Transcript, thread string, end int64, full bool, depth int) {
+	p.threadsMu.Lock()
+	path := p.paths[thread]
+	p.threadsMu.Unlock()
+	if path == "" || end <= 0 || depth >= 8 {
+		return
+	}
+	b, err := readComplete(path)
+	if err != nil {
+		return
+	}
+	base, _ := p.parseRollout(bytes.NewReader(b), path, full, end, depth+1)
+	for i := range base.Events {
+		base.Events[i].inherited = true
+	}
+	for i := range base.Changes {
+		base.Changes[i].inherited = true
+		base.Changes[i].Rel = relTo(t.Session.Cwd, base.Changes[i].Path)
+	}
+	t.insert(0, base)
+}
+
+// parseRollout reads one rollout file, without the subagents it started. When
+// before is set, lines from that ordinal on are left out.
+func (p *codexProvider) parseRollout(f io.Reader, path string, full bool, before int64, depth int) (*Transcript, error) {
 	t := &Transcript{Session: &Session{Provider: "codex", Path: path}}
 	s := t.Session
+	var meta *codexItem              // the file's own, which comes first
+	known := map[string]bool{}       // ids of the model's tool calls
+	withChanges := map[string]bool{} // and of those whose edits are recorded
 	calls := map[string]int{}
 	var fallback []Event // event_msg messages, used only if no response items carry text
 	fallbackPrompt := ""
@@ -178,6 +410,12 @@ func (p *codexProvider) ParseLines(f io.Reader, path string, full bool) (*Transc
 			}
 		}
 		first = false
+		if before > 0 && ln.Ordinal >= before {
+			break
+		}
+		if meta != nil && ln.Ordinal < meta.HistoryStart {
+			continue // the parent's history, copied into a subagent's rollout
+		}
 		ts := parseTime(ln.Timestamp)
 		if ts.IsZero() {
 			ts = parseTime(it.Timestamp)
@@ -185,6 +423,15 @@ func (p *codexProvider) ParseLines(f io.Reader, path string, full bool) (*Transc
 
 		switch kind {
 		case "session_meta":
+			// A rollout that starts with a copy of another thread's history
+			// has that thread's meta in it too.
+			if meta != nil && it.ID != meta.ID {
+				continue
+			}
+			if meta == nil {
+				own := it
+				meta = &own
+			}
 			if it.ID != "" {
 				s.ID = it.ID
 			}
@@ -220,6 +467,11 @@ func (p *codexProvider) ParseLines(f io.Reader, path string, full bool) (*Transc
 					}
 					t.addUsage(it.Info.Last.step(s.Model), ev)
 				}
+				continue
+			}
+			if it.Type == "item_completed" && it.Item != nil {
+				p.addDone(t, it.Item, ts, full, calls, known, withChanges)
+				t.touch(ts)
 				continue
 			}
 			if it.Type == "user_message" || it.Type == "agent_message" {
@@ -268,6 +520,8 @@ func (p *codexProvider) ParseLines(f io.Reader, path string, full bool) (*Transc
 		case "function_call", "custom_tool_call", "local_shell_call":
 			name, input, summary, patch := codexCall(it)
 			changes := parsePatch(patch, s.Cwd)
+			known[it.CallID] = true
+			withChanges[it.CallID] = len(changes) > 0
 			if !full {
 				for _, c := range changes {
 					t.addChange(c, -1)
@@ -291,7 +545,12 @@ func (p *codexProvider) ParseLines(f io.Reader, path string, full bool) (*Transc
 			if idx, ok := calls[it.CallID]; ok {
 				out, failed := codexOutput(it.Output)
 				t.Events[idx].Output = clip(out, maxToolText)
-				t.Events[idx].Error = failed
+				t.Events[idx].Error = t.Events[idx].Error || failed
+			}
+		case "agent_message":
+			// Between agents: a task handed to a subagent, or its report.
+			if text := strings.TrimSpace(codexText(it.Content)); full && text != "" {
+				t.Events = append(t.Events, Event{Kind: "user", Time: ts, Text: text, Sidechain: true})
 			}
 		}
 	}
@@ -321,8 +580,58 @@ func (p *codexProvider) ParseLines(f io.Reader, path string, full bool) (*Transc
 	if s.Cwd != "" {
 		s.Resume = "cd " + shellQuote(s.Cwd) + " && " + s.Resume
 	}
-	t.finish()
+	if meta != nil && meta.HistoryBase != nil {
+		p.addBase(t, meta.HistoryBase.Thread, meta.HistoryBase.End, full, depth)
+	}
 	return t, sc.Err()
+}
+
+// addDone records a file change or command Codex carried out.
+func (p *codexProvider) addDone(t *Transcript, d *codexDone, ts time.Time, full bool, calls map[string]int, known, withChanges map[string]bool) {
+	var changes []FileChange
+	ev := Event{Kind: "tool", Time: ts, Error: d.failed()}
+	switch d.Type {
+	case "FileChange":
+		if !d.failed() && !withChanges[d.ID] {
+			changes = d.fileChanges()
+		}
+		var files []string
+		for _, c := range changes {
+			files = append(files, relTo(t.Session.Cwd, c.Path))
+		}
+		ev.Tool, ev.Summary = "apply_patch", oneLine(strings.Join(files, ", "), 120)
+		ev.Output = clip(strings.TrimSpace(d.Stdout+"\n"+d.Stderr), maxToolText)
+	case "CommandExecution":
+		var argv []string
+		if json.Unmarshal(d.Command, &argv) != nil {
+			var one string
+			json.Unmarshal(d.Command, &one)
+			argv = []string{one}
+		}
+		cmd := strings.Join(argv, " ")
+		if script, ok := shellScript(argv); ok {
+			cmd = script
+		}
+		ev.Tool, ev.Summary = "exec_command", oneLine(cmd, 120)
+		ev.Input, ev.Output = clip("$ "+cmd, maxToolText), clip(d.Output, maxToolText)
+	default:
+		return
+	}
+	idx := -1
+	if full {
+		if i, ok := calls[d.ID]; ok {
+			// The model's own call, already a step: fill in what it lacks.
+			t.Events[i].Error = t.Events[i].Error || ev.Error
+			idx = i
+		} else if !known[d.ID] {
+			t.Events = append(t.Events, ev)
+			idx = len(t.Events) - 1
+		}
+	}
+	for _, c := range changes {
+		c.Time = ts
+		t.addChange(c, idx)
+	}
 }
 
 func isCodexNoise(text string) bool {
@@ -418,6 +727,19 @@ func codexCall(it codexItem) (name, input, summary, patch string) {
 	return
 }
 
+var (
+	shellName = regexp.MustCompile(`(?i)^(?:.*[/\\])?(?:(?:ba|z|da|k|fi)?sh|pwsh|powershell)(?:\.exe)?$`)
+	shellFlag = regexp.MustCompile(`^(?:-[a-z]*c|-(?i:command))$`)
+)
+
+// shellScript returns what a shell was asked to run: "ls" for bash -lc ls.
+func shellScript(argv []string) (string, bool) {
+	if len(argv) == 3 && shellName.MatchString(argv[0]) && shellFlag.MatchString(argv[1]) {
+		return argv[2], true
+	}
+	return "", false
+}
+
 // shellSummary recognises apply_patch invoked through the shell tool, either
 // as ["apply_patch", "<patch>"] or a heredoc inside "bash -lc".
 func shellSummary(argv []string) (summary, patch string) {
@@ -433,8 +755,8 @@ func shellSummary(argv []string) (summary, patch string) {
 		return patchSummary(body), body
 	}
 	cmd := joined
-	if len(argv) == 3 && (argv[0] == "bash" || argv[0] == "zsh" || argv[0] == "sh") && strings.HasPrefix(argv[1], "-") {
-		cmd = argv[2]
+	if script, ok := shellScript(argv); ok {
+		cmd = script
 	}
 	return oneLine(cmd, 120), ""
 }
@@ -471,7 +793,23 @@ func codexOutput(raw json.RawMessage) (string, bool) {
 	if strings.HasPrefix(strings.TrimSpace(text), "{") && json.Unmarshal([]byte(text), &wrapped) == nil && wrapped.Metadata.ExitCode != nil {
 		return wrapped.Output, *wrapped.Metadata.ExitCode != 0
 	}
-	return text, false
+	return text, codexFailed(text)
+}
+
+var codexExit = regexp.MustCompile(`(?m)^(?:Exit code:|Process exited with code) (-?\d+)\s*$`)
+
+// codexFailed reads the lines Codex puts above a tool's output, which say how
+// it ended.
+func codexFailed(text string) bool {
+	if strings.HasPrefix(text, "Script failed") || strings.HasPrefix(text, "apply_patch verification failed") {
+		return true
+	}
+	head, _, ok := strings.Cut(text, "\nOutput:")
+	if !ok {
+		return false
+	}
+	m := codexExit.FindStringSubmatch(head)
+	return m != nil && m[1] != "0"
 }
 
 // parsePatch reads the Codex apply_patch format into file changes. Each "@@"

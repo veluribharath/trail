@@ -682,7 +682,7 @@ function sessionStats(t) {
   let tools = 0, failed = 0, prompts = 0;
   for (const e of t.events) {
     if (e.kind === "tool") { tools++; if (e.error) failed++; }
-    if (e.kind === "user") prompts++;
+    if (e.kind === "user" && !e.sidechain) prompts++;
   }
   return { tools, failed, prompts, files: new Set(t.changes.map((c) => c.rel)).size };
 }
@@ -756,12 +756,16 @@ function exportDialog(s) {
   const d = h(`<dialog class="dlg" aria-labelledby="dlg-title"><form method="dialog">
     <h2 id="dlg-title">Export this session</h2>
     <p>Saves the transcript, its edits and the commits that touch them as one HTML file. It opens in any browser without trail and never goes online.</p>
-    <p class="warn">Transcripts can contain secrets: API keys, tokens, environment variables, file contents and command output. Read the file before you share it.</p>
-    ${hasNotes(notesOf(s.key)) ? `<label class="dlg-check"><input type="checkbox" checked> Include my notes and bookmarks</label>` : ""}
-    <div class="dlg-actions"><button class="btn" value="cancel">Cancel</button><a class="btn primary" href="/api/export?id=${encodeURIComponent(s.key)}" download>${svg("download")}<span>Download HTML</span></a></div>
+    <p class="warn">Transcripts can contain secrets: API keys, tokens, environment variables, file contents and command output. trail hides the ones it recognises, which won’t be all of them, so read the file before you share it.</p>
+    <label class="dlg-check"><input type="checkbox" name="redact" checked> Hide keys and passwords</label>
+    ${hasNotes(notesOf(s.key)) ? `<label class="dlg-check"><input type="checkbox" name="notes" checked> Include my notes and bookmarks</label>` : ""}
+    <div class="dlg-actions"><button class="btn" value="cancel">Cancel</button><a class="btn primary" download>${svg("download")}<span>Download HTML</span></a></div>
   </form></dialog>`);
-  const a = $("a", d), check = $(".dlg-check input", d);
-  if (check) check.onchange = () => { a.href = `/api/export?id=${encodeURIComponent(s.key)}${check.checked ? "" : "&notes=0"}`; };
+  const a = $("a", d), redact = $("[name=redact]", d), notes = $("[name=notes]", d);
+  const link = () => { a.href = `/api/export?id=${encodeURIComponent(s.key)}&redact=${redact.checked ? 1 : 0}${notes && !notes.checked ? "&notes=0" : ""}`; };
+  redact.onchange = link;
+  if (notes) notes.onchange = link;
+  link();
   a.onclick = () => setTimeout(() => d.close(), 0);
   d.addEventListener("close", () => d.remove());
   document.body.append(d);
@@ -1038,7 +1042,7 @@ const trace = {
     const marks = notesOf(t.session.key)?.steps;
     if (marks?.length) {
       ctx.globalAlpha = 1;
-      ctx.fillStyle = col("--blaze");
+      ctx.fillStyle = C.edit;
       const mw = Math.max(3, bw + 1);
       for (const m of marks) if (m.event < t.events.length) ctx.fillRect(this.xOf(m.event) - mw / 2, H - 4, mw, 4);
     }

@@ -39,8 +39,9 @@ func TestUISmoke(t *testing.T) {
 
 	idx := exportIndex() // every provider's fixtures
 	sessions := idx.Sessions()
+	notes := NewNoteStore("")
 	mux := http.NewServeMux()
-	mux.Handle("/", (&Server{index: idx, search: NewSearch(idx), home: "/work", version: "test"}).Handler())
+	mux.Handle("/", (&Server{index: idx, search: NewSearch(idx), notes: notes, home: "/work", version: "test"}).Handler())
 	// The export, served as a page rather than a download.
 	mux.HandleFunc("GET /exported", func(w http.ResponseWriter, r *http.Request) {
 		tr, err := idx.Load(r.URL.Query().Get("id"))
@@ -79,6 +80,31 @@ func TestUISmoke(t *testing.T) {
 	b.waitFor(fmt.Sprintf(`document.querySelector(".tree .sess[aria-current=true]")?.dataset.key !== %q`, first))
 	b.key("k", 0)
 	b.waitFor(fmt.Sprintf(`document.querySelector(".tree .sess[aria-current=true]")?.dataset.key === %q`, first))
+
+	// Bookmarking a step shows on it, reaches the notes file and survives a
+	// reload, which draws the trace with the bookmark on it.
+	b.waitFor(`!!document.querySelector(".log .ev .mark-btn")`)
+	b.eval(`document.querySelector(".log .ev .mark-btn").click()`)
+	b.waitFor(`!!document.querySelector(".log .ev.marked .step-note")`)
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if n := notes.Get(first); n != nil && len(n.Steps) == 1 {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatalf("the step's bookmark was never saved: %+v", notes.Get(first))
+		}
+	}
+	b.eval(`location.reload()`)
+	b.waitFor(`!!document.querySelector(".log .ev.marked .step-note")`)
+	b.check()
+
+	// Exporting hides credentials unless told not to.
+	b.eval(`document.querySelector("#export").click()`)
+	b.waitFor(`document.querySelector(".dlg a.primary")?.getAttribute("href").includes("&redact=1")`)
+	b.eval(`document.querySelector(".dlg [name=redact]").click()`)
+	b.waitFor(`document.querySelector(".dlg a.primary")?.getAttribute("href").includes("&redact=0")`)
+	b.eval(`document.querySelector(".dlg").close()`)
+	b.waitFor(`!document.querySelector(".dlg")`)
 
 	// The palette opens on Ctrl+K, finds a session by name and by transcript
 	// text, and Enter opens the selection.

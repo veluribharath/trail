@@ -20,7 +20,8 @@ type sessionStats struct {
 func collectStats(t *Transcript) *sessionStats {
 	st := &sessionStats{tools: map[string][2]int{}, files: map[string]int{}}
 	for _, e := range t.Events {
-		if e.Kind != "tool" || e.Tool == "" {
+		// A fork's copy of the original session's steps counts once, there.
+		if e.Kind != "tool" || e.Tool == "" || e.inherited {
 			continue
 		}
 		c := st.tools[e.Tool]
@@ -32,7 +33,7 @@ func collectStats(t *Transcript) *sessionStats {
 	}
 	for _, c := range t.Changes {
 		p := c.Path
-		if p == "" {
+		if p == "" || c.inherited {
 			continue
 		}
 		if !filepath.IsAbs(p) && t.Session.Cwd != "" {
@@ -193,7 +194,7 @@ func BuildStats(sessions []*Session, per map[string]*sessionStats, q StatsQuery)
 		at := sessionStart(s).Local()
 		days[at.Format("2006-01-02")] = true
 		st.Totals.Sessions++
-		st.Totals.Edits += s.Edits
+		st.Totals.Edits += s.Edits - s.inherited
 
 		p := projects[s.Root]
 		if p == nil {
@@ -201,7 +202,7 @@ func BuildStats(sessions []*Session, per map[string]*sessionStats, q StatsQuery)
 			projects[s.Root] = p
 		}
 		p.Sessions++
-		p.Edits += s.Edits
+		p.Edits += s.Edits - s.inherited
 		if s.Ended.After(p.Last) {
 			p.Last = s.Ended
 		}
@@ -211,7 +212,7 @@ func BuildStats(sessions []*Session, per map[string]*sessionStats, q StatsQuery)
 			agents[s.Provider] = a
 		}
 		a.Sessions++
-		a.Edits += s.Edits
+		a.Edits += s.Edits - s.inherited
 
 		b := buckets[bucketStart(at, st.Bucket).Unix()]
 		if b != nil {

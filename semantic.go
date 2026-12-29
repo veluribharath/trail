@@ -171,14 +171,14 @@ func (s *Semantic) load(ctx context.Context, f indexedFile) (*semSession, error)
 		for k, b := range batch {
 			docs[k] = s.docPrefix() + b
 		}
-		vecs, err := s.embed.Embed(ctx, docs)
+		vecs, err := s.embedDocs(ctx, docs)
 		if err != nil {
 			return nil, err
 		}
-		if len(vecs) != len(batch) {
-			return nil, fmt.Errorf("embedding server returned %d vectors for %d texts", len(vecs), len(batch))
-		}
 		for k, v := range vecs {
+			if v == nil {
+				continue // the server won't take this text
+			}
 			if ss.dims == 0 {
 				ss.dims = len(v)
 			}
@@ -191,6 +191,39 @@ func (s *Semantic) load(ctx context.Context, f indexedFile) (*semSession, error)
 	}
 	s.writeCache(f, ss)
 	return ss, nil
+}
+
+// embedDocs embeds a batch. A server can refuse a text (too long for the
+// model, say) and the whole batch with it, so the texts of a refused batch are
+// sent one by one, and one refused by itself gets a nil vector. A server that
+// refuses even a plain word is broken or has no such model: that is an error.
+func (s *Semantic) embedDocs(ctx context.Context, docs []string) ([][]float32, error) {
+	vecs, err := s.embed.Embed(ctx, docs)
+	if err == nil && len(vecs) == len(docs) {
+		return vecs, nil
+	}
+	if err == nil {
+		err = fmt.Errorf("embedding server returned %d vectors for %d texts", len(vecs), len(docs))
+	} else if !errors.As(err, new(*embedRefused)) {
+		return nil, err
+	}
+	if probe, perr := s.embed.Embed(ctx, []string{s.docPrefix() + "trail"}); perr != nil || len(probe) != 1 {
+		return nil, err
+	}
+	if len(docs) == 1 {
+		return make([][]float32, 1), nil
+	}
+	out := make([][]float32, len(docs))
+	for i, d := range docs {
+		v, err := s.embed.Embed(ctx, []string{d})
+		switch {
+		case err == nil && len(v) == 1:
+			out[i] = v[0]
+		case err != nil && !errors.As(err, new(*embedRefused)):
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // chunkTranscript splits a transcript into turns: a prompt and everything up
@@ -446,7 +479,7 @@ func (s *Semantic) addRelated(sh *SessionHits, m semMatch, q Query) {
 				if e.Kind == "tool" {
 					text = strings.TrimSpace(e.Tool + " " + e.Summary)
 				}
-				sh.Hits = append(sh.Hits, Hit{Event: ev, Field: "related", Snippet: snippet(text, q.words)})
+				sh.Hits = append(sh.Hits, Hit{Event: ev, Field: "related", Snippet: q.snippet(text, q.words)})
 				added++
 			}
 		}
@@ -470,7 +503,7 @@ func containsInt(xs []int, x int) bool {
 
 /* ---------------- disk cache ---------------- */
 
-const cacheMagic = "trailvec2"
+const cacheMagic = "trailvec3"
 
 // cacheFile names a session's vectors by a hash of its path, so the cache
 // directory doesn't spell out project folders.
@@ -585,6 +618,12 @@ type httpEmbedder struct {
 	client *http.Client
 }
 
+// embedRefused is an answer from the embedding server that isn't vectors, as
+// opposed to no answer.
+type embedRefused struct{ msg string }
+
+func (e *embedRefused) Error() string { return e.msg }
+
 func newHTTPEmbedder(base, model string) *httpEmbedder {
 	base = strings.TrimRight(base, "/")
 	return &httpEmbedder{base: base, model: model, openai: strings.HasSuffix(base, "/v1"), client: &http.Client{Timeout: 2 * time.Minute}}
@@ -619,9 +658,9 @@ func (e *httpEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, 
 		}
 		json.Unmarshal(raw, &msg)
 		if msg.Error != nil {
-			return nil, fmt.Errorf("embedding server: %v", msg.Error)
+			return nil, &embedRefused{fmt.Sprintf("embedding server: %v", msg.Error)}
 		}
-		return nil, fmt.Errorf("embedding server answered %s", resp.Status)
+		return nil, &embedRefused{"embedding server answered " + resp.Status}
 	}
 	if e.openai {
 		var out struct {

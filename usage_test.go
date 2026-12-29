@@ -49,7 +49,7 @@ func TestClaudeUsage(t *testing.T) {
 		t.Errorf("context should be the largest prompt: %d", u.Context)
 	}
 	steps := eventsWithUsage(tr)
-	if len(steps) != 3 || steps[0].Tool != "Bash" || steps[0].Usage.Output != 300 || steps[1].Text != "Done in fast mode." {
+	if len(steps) != 4 || steps[0].Tool != "Bash" || steps[0].Usage.Output != 300 || !steps[1].Sidechain || steps[2].Text != "Done in fast mode." {
 		t.Errorf("per-step usage should sit on each response's last event: %+v", steps)
 	}
 

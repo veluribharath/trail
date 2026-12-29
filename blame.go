@@ -130,7 +130,7 @@ func Blame(ctx context.Context, idx *Index, path string) BlameResult {
 	if _, err := exec.LookPath("git"); err == nil {
 		if top, err := git(ctx, filepath.Dir(abs), "rev-parse", "--show-toplevel"); err == nil {
 			res.Toplevel = strings.TrimSpace(top)
-			if r, err := filepath.Rel(res.Toplevel, abs); err == nil && !strings.HasPrefix(r, "..") {
+			if r, err := filepath.Rel(res.Toplevel, abs); err == nil && !outside(r) {
 				res.Rel = filepath.ToSlash(r)
 			}
 			out, err := git(ctx, res.Toplevel, "blame", "--line-porcelain", "--", res.Rel)
@@ -391,7 +391,14 @@ func blameEdits(idx *Index, root string, names, bases map[string]bool, res *Blam
 			edits = append(edits, e)
 		}
 	}
-	sort.SliceStable(edits, func(i, j int) bool { return edits[i].when.Before(edits[j].when) })
+	// Of one edit and a fork's copy of it, the original comes first and wins.
+	copied := func(e *edit) bool { return e.ev >= 0 && e.ev < len(e.t.Events) && e.t.Events[e.ev].inherited }
+	sort.SliceStable(edits, func(i, j int) bool {
+		if !edits[i].when.Equal(edits[j].when) {
+			return edits[i].when.Before(edits[j].when)
+		}
+		return !copied(edits[i]) && copied(edits[j])
+	})
 	return edits
 }
 
@@ -486,7 +493,7 @@ func fileKey(idx *Index, p string) string {
 	if wt != "" {
 		top = wt
 	}
-	if r, err := filepath.Rel(top, p); err == nil && !strings.HasPrefix(r, "..") {
+	if r, err := filepath.Rel(top, p); err == nil && !outside(r) {
 		return root + "\x00" + filepath.ToSlash(r)
 	}
 	return p
